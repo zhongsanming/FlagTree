@@ -689,22 +689,93 @@ struct TileCubeLaunchToHIVM : OpRewritePattern<tile::CubeLaunchOp> {
     Value realK = rewriter.create<arith::ConstantIndexOp>(loc, K);
     Value realN = rewriter.create<arith::ConstantIndexOp>(loc, N);
     auto unit = rewriter.getUnitAttr();
-    auto toTensor = [&](Value mem, bool writable) -> Value {
-      auto memTy = cast<MemRefType>(mem.getType());
-      auto tTy = RankedTensorType::get(memTy.getShape(),
-                                       memTy.getElementType());
-      return rewriter.create<bufferization::ToTensorOp>(loc, tTy, mem,
-                                                        /*restrict=*/true,
-                                                        writable);
+    // Tile buffers are lowered to flat memrefs; the rank-2 value seen here is
+    // only an unrealized cast of that flat allocation. Always work on the
+    // underlying flat memref so no rank-changing cast survives to codegen.
+    auto unwrapFlat = [](Value mem) -> Value {
+      if (auto cast = mem.getDefiningOp<UnrealizedConversionCastOp>()) {
+        if (cast->getNumOperands() == 1 &&
+            isa<MemRefType>(cast->getOperand(0).getType()))
+          return cast->getOperand(0);
+      }
+      return mem;
     };
-    Value aTensor = toTensor(a, /*writable=*/false);
-    Value bTensor = toTensor(b, /*writable=*/false);
-    rewriter.create<hivm::MmadL1Op>(
-        loc, TypeRange{}, aTensor, bTensor, init, realM, realK, realN, acc,
-        Value{},
+    auto to2DTensor = [&](Value mem, Type bufType) -> Value {
+      auto bufTy = dyn_cast<tile::BufType>(bufType);
+      if (!bufTy)
+        return mem;
+      auto shape = llvm::SmallVector<int64_t>(bufTy.getShape());
+      if (shape.size() != 2)
+        return mem;
+      mem = unwrapFlat(mem);
+      auto memTy = dyn_cast<MemRefType>(mem.getType());
+      if (!memTy)
+        return mem;
+      auto tTy = RankedTensorType::get(shape, memTy.getElementType());
+      if (memTy.getRank() == 2)
+        return rewriter.create<bufferization::ToTensorOp>(
+            loc, tTy, mem, /*restrict=*/true, /*writable=*/false);
+      if (memTy.getRank() != 1)
+        return mem;
+      auto flatTy = RankedTensorType::get({memTy.getNumElements()},
+                                          memTy.getElementType());
+      Value flat = rewriter.create<bufferization::ToTensorOp>(
+          loc, flatTy, mem, /*restrict=*/true, /*writable=*/false);
+      ReassociationIndices group{0, 1};
+      return rewriter.create<tensor::ExpandShapeOp>(
+          loc, tTy, flat, ArrayRef<ReassociationIndices>{group});
+    };
+    auto toFractalCTensor = [&](Value mem, Type bufType) -> Value {
+      auto bufTy = dyn_cast<tile::BufType>(bufType);
+      if (!bufTy)
+        return mem;
+      mem = unwrapFlat(mem);
+      auto memTy = dyn_cast<MemRefType>(mem.getType());
+      if (!memTy)
+        return mem;
+      auto shape = llvm::SmallVector<int64_t>(bufTy.getShape());
+      if (shape.size() != 2)
+        return mem;
+      constexpr int64_t blk = 16;
+      int64_t M = shape[0], N = shape[1];
+      if (M % blk || N % blk)
+        return mem;
+      llvm::SmallVector<int64_t> fshape{M / blk, N / blk, blk, blk};
+      llvm::SmallVector<int64_t> strides{(N / blk) * blk * blk, blk * blk, blk,
+                                        1};
+      auto viewTy = MemRefType::get(fshape, memTy.getElementType(),
+                                    MemRefLayoutAttrInterface{},
+                                    memTy.getMemorySpace());
+      Value view = rewriter.create<memref::ReinterpretCastOp>(
+          loc, viewTy, mem, 0, fshape, strides);
+      auto tTy = RankedTensorType::get(fshape, memTy.getElementType());
+      return rewriter.create<bufferization::ToTensorOp>(
+          loc, tTy, view, /*restrict=*/true, /*writable=*/true);
+    };
+    Value aView = to2DTensor(a, op.getA().getType());
+    Value bView = to2DTensor(b, op.getB().getType());
+    Value cView = toFractalCTensor(acc, op.getAcc().getType());
+    auto mmad = rewriter.create<hivm::MmadL1Op>(
+        loc, TypeRange{cView.getType()}, aView, bView, init, realM, realK,
+        realN, cView,
+        /*per_channel_bias=*/Value{},
         op.getTransposeA().has_value() ? unit : UnitAttr{},
         op.getTransposeB().has_value() ? unit : UnitAttr{},
-        UnitAttr{}, UnitAttr{});
+        /*enable_HF32=*/UnitAttr{}, /*enable_I4=*/UnitAttr{});
+    mmad->setAttr("already_set_real_mkn", rewriter.getUnitAttr());
+    auto rewire = [&](hivm::FixpipeOp fp) {
+      Value src = fp.getSrc();
+      bool match = (src == acc);
+      if (!match) {
+        if (auto cast = src.getDefiningOp<UnrealizedConversionCastOp>())
+          match = cast->getNumOperands() == 1 &&
+                  cast->getOperand(0) == op.getAcc();
+      }
+      if (match)
+        fp.getSrcMutable().assign(mmad.getResult(0));
+    };
+    if (Block *block = op->getBlock())
+      block->walk(rewire);
     rewriter.eraseOp(op);
     return success();
   }

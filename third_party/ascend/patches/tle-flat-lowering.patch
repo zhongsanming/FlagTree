@@ -1,5 +1,5 @@
 diff --git a/third_party/ascend/lib/CommonIRToHIVM/CommonIRToHIVM.cpp b/third_party/ascend/lib/CommonIRToHIVM/CommonIRToHIVM.cpp
-index 199b25a..3487afb 100644
+index 199b25a..c02348a 100644
 --- a/third_party/ascend/lib/CommonIRToHIVM/CommonIRToHIVM.cpp
 +++ b/third_party/ascend/lib/CommonIRToHIVM/CommonIRToHIVM.cpp
 @@ -126,12 +126,14 @@ static hivm::AddressSpace mapMemSpaceToHIVM(tile::MemorySpace tileSpace) {
@@ -133,11 +133,66 @@ index 199b25a..3487afb 100644
      rewriter.create<hivm::CopyOp>(op.getLoc(), TypeRange{}, srcMem, dstMem);
      rewriter.eraseOp(op);
      return success();
+@@ -594,6 +626,46 @@ struct LowerMemrefCastToTensor
+   }
+ };
+ 
++//===----------------------------------------------------------------------===//
++// Pattern: realize rank-changing memref casts as real strided views.
++//
++// tile buffers are flattened to 1-D memrefs.  A TLE tile.cube_launch that
++// views such a buffer as a 2-D L1/L0C operand materializes the view as an
++// unrealized_conversion_cast before the flattening runs; after flattening the
++// cast connects a 1-D memref to a 2-D identity memref.  Device codegen cannot
++// translate unrealized casts, so rebuild them as memref.reinterpret_cast.
++//===----------------------------------------------------------------------===//
++struct RealizeRankChangingMemRefCast
++    : public OpRewritePattern<UnrealizedConversionCastOp> {
++  using OpRewritePattern::OpRewritePattern;
++
++  LogicalResult matchAndRewrite(UnrealizedConversionCastOp op,
++                                PatternRewriter &rewriter) const override {
++    if (!isOneToOne(op))
++      return failure();
++    Value in = op.getInputs().front();
++    auto srcTy = dyn_cast<MemRefType>(in.getType());
++    auto dstTy = dyn_cast<MemRefType>(op->getResult(0).getType());
++    if (!srcTy || !dstTy)
++      return failure();
++    if (srcTy.getElementType() != dstTy.getElementType() ||
++        srcTy.getMemorySpace() != dstTy.getMemorySpace())
++      return failure();
++    if (srcTy.getNumElements() != dstTy.getNumElements())
++      return failure();
++    if (!srcTy.getLayout().isIdentity() || !dstTy.getLayout().isIdentity())
++      return failure();
++    if (srcTy.getRank() == dstTy.getRank())
++      return failure();
++    SmallVector<int64_t> strides(dstTy.getRank(), 1);
++    for (int i = dstTy.getRank() - 2; i >= 0; --i)
++      strides[i] = strides[i + 1] * dstTy.getShape()[i + 1];
++    rewriter.replaceOpWithNewOp<memref::ReinterpretCastOp>(
++        op, dstTy, in, 0, dstTy.getShape(), strides);
++    return success();
++  }
++};
++
+ //===----------------------------------------------------------------------===//
+ // Pattern C (utility): simplify chains of one-to-one unrealized casts whose
+ // outer source type equals the outer result type.  This catches cases like
+@@ -793,6 +865,7 @@ void CommonIRToHIVMPass::runOnOperation() {
+   }
+ 
+   APPLY_REWRITE_PATTERN(TileAllocToMemRef);
++  APPLY_REWRITE_PATTERN(RealizeRankChangingMemRefCast);
+   APPLY_REWRITE_PATTERN(TileSubviewToMemrefSubview);
+   APPLY_REWRITE_PATTERN(TileToTensorEliminate);
+   APPLY_REWRITE_PATTERN(TileCopyToHIVM);
 diff --git a/third_party/ascend/lib/CommonIRToHIVM/TensorViewToHIVM.cpp b/third_party/ascend/lib/CommonIRToHIVM/TensorViewToHIVM.cpp
-index 737bb1e..2307a6e 100644
+index 737bb1e..17a73d1 100644
 --- a/third_party/ascend/lib/CommonIRToHIVM/TensorViewToHIVM.cpp
 +++ b/third_party/ascend/lib/CommonIRToHIVM/TensorViewToHIVM.cpp
-@@ -689,22 +689,76 @@ struct TileCubeLaunchToHIVM : OpRewritePattern<tile::CubeLaunchOp> {
+@@ -689,22 +689,93 @@ struct TileCubeLaunchToHIVM : OpRewritePattern<tile::CubeLaunchOp> {
      Value realK = rewriter.create<arith::ConstantIndexOp>(loc, K);
      Value realN = rewriter.create<arith::ConstantIndexOp>(loc, N);
      auto unit = rewriter.getUnitAttr();
@@ -148,13 +203,32 @@ index 737bb1e..2307a6e 100644
 -      return rewriter.create<bufferization::ToTensorOp>(loc, tTy, mem,
 -                                                        /*restrict=*/true,
 -                                                        writable);
++    // Tile buffers are lowered to flat memrefs; the rank-2 value seen here is
++    // only an unrealized cast of that flat allocation. Always work on the
++    // underlying flat memref so no rank-changing cast survives to codegen.
++    auto unwrapFlat = [](Value mem) -> Value {
++      if (auto cast = mem.getDefiningOp<UnrealizedConversionCastOp>()) {
++        if (cast->getNumOperands() == 1 &&
++            isa<MemRefType>(cast->getOperand(0).getType()))
++          return cast->getOperand(0);
++      }
++      return mem;
+     };
+-    Value aTensor = toTensor(a, /*writable=*/false);
+-    Value bTensor = toTensor(b, /*writable=*/false);
+-    rewriter.create<hivm::MmadL1Op>(
+-        loc, TypeRange{}, aTensor, bTensor, init, realM, realK, realN, acc,
+-        Value{},
 +    auto to2DTensor = [&](Value mem, Type bufType) -> Value {
-+      auto memTy = dyn_cast<MemRefType>(mem.getType());
 +      auto bufTy = dyn_cast<tile::BufType>(bufType);
-+      if (!memTy || !bufTy)
++      if (!bufTy)
 +        return mem;
 +      auto shape = llvm::SmallVector<int64_t>(bufTy.getShape());
 +      if (shape.size() != 2)
++        return mem;
++      mem = unwrapFlat(mem);
++      auto memTy = dyn_cast<MemRefType>(mem.getType());
++      if (!memTy)
 +        return mem;
 +      auto tTy = RankedTensorType::get(shape, memTy.getElementType());
 +      if (memTy.getRank() == 2)
@@ -169,16 +243,14 @@ index 737bb1e..2307a6e 100644
 +      ReassociationIndices group{0, 1};
 +      return rewriter.create<tensor::ExpandShapeOp>(
 +          loc, tTy, flat, ArrayRef<ReassociationIndices>{group});
-     };
--    Value aTensor = toTensor(a, /*writable=*/false);
--    Value bTensor = toTensor(b, /*writable=*/false);
--    rewriter.create<hivm::MmadL1Op>(
--        loc, TypeRange{}, aTensor, bTensor, init, realM, realK, realN, acc,
--        Value{},
++    };
 +    auto toFractalCTensor = [&](Value mem, Type bufType) -> Value {
-+      auto memTy = dyn_cast<MemRefType>(mem.getType());
 +      auto bufTy = dyn_cast<tile::BufType>(bufType);
-+      if (!memTy || !bufTy)
++      if (!bufTy)
++        return mem;
++      mem = unwrapFlat(mem);
++      auto memTy = dyn_cast<MemRefType>(mem.getType());
++      if (!memTy)
 +        return mem;
 +      auto shape = llvm::SmallVector<int64_t>(bufTy.getShape());
 +      if (shape.size() != 2)

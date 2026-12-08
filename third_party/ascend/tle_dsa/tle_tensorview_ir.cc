@@ -123,6 +123,16 @@ static MemRefType bufToMemRef(mlir::triton::tile::BufType ty) {
       hivm::AddressSpaceAttr::get(ctx, toHivmSpace(ty.getMemorySpace())));
 }
 
+static MemRefType bufToFlatMemRef(mlir::triton::tile::BufType ty) {
+  auto *ctx = ty.getElementType().getContext();
+  int64_t n = 1;
+  for (auto d : ty.getShape())
+    n *= d;
+  return MemRefType::get(
+      {n}, ty.getElementType(), MemRefLayoutAttrInterface{},
+      hivm::AddressSpaceAttr::get(ctx, toHivmSpace(ty.getMemorySpace())));
+}
+
 void init_tle_fixpipe_ir(py::module &&m) {
   auto *cls = ir::getBuilderClass();
   cls->def("create_tile_fixpipe",
@@ -133,7 +143,7 @@ void init_tle_fixpipe_ir(py::module &&m) {
              if (!srcTy || !dstTy)
                throw py::value_error("tile_fixpipe expects tile buffers");
              auto *ctx = self.getBuilder().getContext();
-             auto srcMemTy = bufToMemRef(srcTy);
+             auto srcMemTy = bufToFlatMemRef(srcTy);
              auto dstMemTy = bufToMemRef(dstTy);
              Value srcMem = self
                                 .create<UnrealizedConversionCastOp>(

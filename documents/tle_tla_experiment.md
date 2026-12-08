@@ -271,3 +271,40 @@ MMAD/Fixpipe into AIC/AIV modules, while the vendor tl.dot baseline does.
 
 Next: integrate the explicit ops into the mix-CV scoping/splitting, or force a
 single-core kernel.
+
+
+## Template ABI findings + MIX split blocker (2026-12-09)
+
+Facts established by inspecting the payload template bitcode and the
+intermediate modules:
+
+- The A5 regbase cube template `mma_tile_core` takes rank-4 (fractal) L1/L0C
+  memrefs.  A rank-4 L0C accumulator produces a 46-argument
+  `mma_tile_half_to_float` call; a rank-2 accumulator produces 42.
+- The payload Fixpipe templates contain only 4D->2D and 5D->3D variants
+  (`..._4d_to_2d_ubuf`, `..._4d_to_2d_gm`, `..._4d_to_2d_cbuf`,
+  `..._5d_to_3d_*`).  There is **no** `fixpipe_nz2nd_..._2d_to_2d_*`
+  symbol anywhere in CANN 9.3 or in the payload.
+- Consequence: the L0C result must stay fractal rank-4 through the Fixpipe.
+  `InsertConvertLayoutAroundMmadL1` keeps the fractal result only when the
+  Fixpipe destination is an L1 alloc (`usedByFixpipeCbuf`).  We relaxed that
+  check to also accept a UB destination, so the explicit L0C->UB fixpipe is
+  legal and matches `..._4d_to_2d_ubuf`.
+- The earlier vendor regression (`undefined symbol
+  _mlir_ciface_fixpipe_nz2nd_float_to_half_2d_to_2d_gm`) was caused by a
+  TLE-specific branch that kept C rank-2 for *all* MMADs carrying
+  `already_set_real_mkn` (vendor MMADs carry it too).  Removing that branch
+  restores the vendor path: `maxdiff 0.0039`, `allclose True`.
+
+Current explicit-path blocker: the explicit kernel stays
+`hivm.func_core_type = MIX`; our temporary `splitMixModule` fallback clones the
+whole MIX function into both AIC and AIV, so the AIV (BiShengSIMD) pipeline sees
+Cube `hivm.hir.convert_layout` / `mmadL1` and fails with
+`failed to legalize operation 'hivm.hir.convert_layout'`.
+
+Proper fix (next): make the mix-CV scoping produce separate AIC and AIV
+functions for the explicit kernel.  The GM store is currently a
+`bufferization.materialize_in_destination`, which the mix-CV pass does not
+recognize as vector work; routing the final store through the canonical
+`hivm.hir.store` (UB -> GM) path, or forcing a pure-AIC L0C->GM drain, should
+let the splitter assign core types correctly.
