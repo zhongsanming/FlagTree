@@ -624,6 +624,49 @@ static LogicalResult lowerViewStore(tile::StoreOp op,
   return success();
 }
 
+static MemRefType convertTvPtrToMemRef(tv::PtrType ptrTy) {
+  auto pointeeTy = ptrTy.getPointeeType();
+  auto *ctx = pointeeTy.getContext();
+  auto gmSpace = hivm::AddressSpaceAttr::get(ctx, hivm::AddressSpace::GM);
+  if (auto rankedTy = dyn_cast<RankedTensorType>(pointeeTy))
+    return MemRefType::get(rankedTy.getShape(), rankedTy.getElementType(),
+                           MemRefLayoutAttrInterface{}, gmSpace);
+  return MemRefType::get({ShapedType::kDynamic}, pointeeTy,
+                         MemRefLayoutAttrInterface{}, gmSpace);
+}
+
+static void legalizeTvPtrSignature(triton::FuncOp func) {
+  auto funcType = func.getFunctionType();
+  bool changed = false;
+  SmallVector<Type> newInputs;
+  for (auto ty : funcType.getInputs()) {
+    if (auto tvPtrTy = dyn_cast<tv::PtrType>(ty)) {
+      newInputs.push_back(convertTvPtrToMemRef(tvPtrTy));
+      changed = true;
+    } else {
+      newInputs.push_back(ty);
+    }
+  }
+  if (!changed)
+    return;
+  func.setFunctionType(FunctionType::get(func.getContext(), newInputs,
+                                         funcType.getResults()));
+  if (func.empty())
+    return;
+  Block &entry = func.front();
+  OpBuilder builder(&entry, entry.begin());
+  for (unsigned i = 0; i < entry.getNumArguments(); ++i) {
+    BlockArgument arg = entry.getArgument(i);
+    auto tvPtrTy = dyn_cast<tv::PtrType>(arg.getType());
+    if (!tvPtrTy)
+      continue;
+    arg.setType(convertTvPtrToMemRef(tvPtrTy));
+    auto cast = builder.create<UnrealizedConversionCastOp>(func.getLoc(),
+                                                           tvPtrTy, arg);
+    arg.replaceAllUsesExcept(cast.getResult(0), cast);
+  }
+}
+
 namespace {
 struct TileLoadFromView : OpRewritePattern<tile::LoadOp> {
   using OpRewritePattern<tile::LoadOp>::OpRewritePattern;
@@ -647,6 +690,7 @@ struct CommonIRTensorViewToHIVMPass
     : public mlir::triton::impl::CommonIRTensorViewToHIVMBase<
           CommonIRTensorViewToHIVMPass> {
   void runOnOperation() override {
+    getOperation().walk([](triton::FuncOp func) { legalizeTvPtrSignature(func); });
     RewritePatternSet patterns(&getContext());
     patterns.add<TileLoadFromView, TileStoreToView>(&getContext());
     if (failed(applyPatternsAndFoldGreedily(getOperation(), std::move(patterns))))

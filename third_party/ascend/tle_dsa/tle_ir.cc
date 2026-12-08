@@ -9,6 +9,7 @@
 
 #ifdef __TLE_DSA__
 #include "mlir-ext/Dialect/CommonIR/IR/CommonIRDialect.h"
+#include "triton-shared/Dialect/TensorView/IR/TensorViewDialect.h"
 
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
 #endif
@@ -443,6 +444,7 @@ void init_tle_dsa_ir(py::module &&m) {
   m.def("load_tile_dialects", [](MLIRContext &context) {
     DialectRegistry registry;
     registry.insert<mlir::triton::tile::CommonIRDialect>();
+    registry.insert<mlir::triton::tv::TensorViewDialect>();
     context.appendDialectRegistry(registry);
     context.loadAllAvailableDialects();
   });

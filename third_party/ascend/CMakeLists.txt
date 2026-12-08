@@ -120,12 +120,14 @@ add_triton_plugin(TritonAscend
   ${CMAKE_CURRENT_SOURCE_DIR}/triton_ascend.cc
   ${CMAKE_CURRENT_SOURCE_DIR}/ascend_ir.cc
   ${CMAKE_CURRENT_SOURCE_DIR}/tle_dsa/tle_ir.cc
+  ${CMAKE_CURRENT_SOURCE_DIR}/tle_dsa/tle_tensorview_ir.cc
   LINK_LIBS
   CommonIRIR
   TritonToGraph
   TritonToLinalg
   BiShengIRScopeDialect
   BiShengIRHIVMDialect
+  TensorViewIR
   MLIRMemRefDialect
   MLIRTensorDialect
   MLIRBufferizationDialect

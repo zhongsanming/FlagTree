@@ -47,6 +47,7 @@
 #endif
 #ifdef __FLAGTREE_COMMON_IR__
 #include "mlir-ext/Dialect/CommonIR/IR/CommonIRDialect.h"
+#include "triton-shared/Dialect/TensorView/IR/TensorViewDialect.h"
 #include "nvidia/include/CommonIRToTTGIR/Passes.h"
 #endif // __FLAGTREE_COMMON_IR__
 #include "triton/Dialect/Gluon/Transforms/Passes.h"
@@ -216,6 +217,7 @@ inline void registerTritonDialects(mlir::DialectRegistry &registry) {
 #endif
 #ifdef __FLAGTREE_COMMON_IR__
       mlir::triton::tile::CommonIRDialect,
+      mlir::triton::tv::TensorViewDialect,
 #endif // __FLAGTREE_COMMON_IR__
 #ifdef __MCTLE__
       mlir::triton::mctle::McTleDialect,
