@@ -130,7 +130,7 @@ _LEGACY_LANGUAGE_TYPES = frozenset({"tensor_view", "tensor_view_type"})
 def __getattr__(name):
     if name in _LEGACY_LANGUAGE_TYPES:
         return getattr(_language, name)
-    if name in {"make_tensor_view", "tile_load", "tile_store"}:
+    if name in {"make_tensor_view", "tile_load", "tile_store", "tile_fixpipe"}:
         from . import dsa
         return getattr(dsa, name)
     if name not in _EXTENSION_APIS:

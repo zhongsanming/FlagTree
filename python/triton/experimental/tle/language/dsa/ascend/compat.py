@@ -705,3 +705,12 @@ __all__.extend([
     "tile_load",
     "tile_store",
 ])
+
+@builtin
+def tile_fixpipe(src, dst, dma_mode="nz2nd", _semantic=None):
+    """Copy an L0C buffer to UB/other space through hivm.hir.fixpipe."""
+    _semantic.builder.create_tile_fixpipe(src.handle, dst.handle,
+                                          str(_unwrap_if_constexpr(dma_mode)))
+
+
+__all__.append("tile_fixpipe")

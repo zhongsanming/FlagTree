@@ -101,3 +101,63 @@ void init_tle_tensorview_ir(py::module &&m) {
                  mlir::StringAttr(), ms);
            });
 }
+
+static hivm::AddressSpace toHivmSpace(mlir::triton::tile::MemorySpace space) {
+  using MS = mlir::triton::tile::MemorySpace;
+  switch (space) {
+  case MS::GM: return hivm::AddressSpace::GM;
+  case MS::L1: return hivm::AddressSpace::L1;
+  case MS::L0A: return hivm::AddressSpace::L0A;
+  case MS::L0B: return hivm::AddressSpace::L0B;
+  case MS::L0C: return hivm::AddressSpace::L0C;
+  case MS::UB: return hivm::AddressSpace::UB;
+  default: return hivm::AddressSpace::UB;
+  }
+}
+
+static MemRefType bufToMemRef(mlir::triton::tile::BufType ty) {
+  auto *ctx = ty.getElementType().getContext();
+  return MemRefType::get(
+      llvm::SmallVector<int64_t>(ty.getShape()), ty.getElementType(),
+      MemRefLayoutAttrInterface{},
+      hivm::AddressSpaceAttr::get(ctx, toHivmSpace(ty.getMemorySpace())));
+}
+
+void init_tle_fixpipe_ir(py::module &&m) {
+  auto *cls = ir::getBuilderClass();
+  cls->def("create_tile_fixpipe",
+           [](TritonOpBuilder &self, Value src, Value dst,
+              std::string mode) -> void {
+             auto srcTy = dyn_cast<mlir::triton::tile::BufType>(src.getType());
+             auto dstTy = dyn_cast<mlir::triton::tile::BufType>(dst.getType());
+             if (!srcTy || !dstTy)
+               throw py::value_error("tile_fixpipe expects tile buffers");
+             auto *ctx = self.getBuilder().getContext();
+             auto srcMemTy = bufToMemRef(srcTy);
+             auto dstMemTy = bufToMemRef(dstTy);
+             Value srcMem = self
+                                .create<UnrealizedConversionCastOp>(
+                                    TypeRange{srcMemTy}, ValueRange{src})
+                                .getResult(0);
+             Value dstMem = self
+                                .create<UnrealizedConversionCastOp>(
+                                    TypeRange{dstMemTy}, ValueRange{dst})
+                                .getResult(0);
+             auto dma = mode == "nz2dn"
+                            ? hivm::FixpipeDMAMode::NZ2DN
+                            : (mode == "normal" ? hivm::FixpipeDMAMode::NZ2NZ
+                                                : hivm::FixpipeDMAMode::NZ2ND);
+             auto preQuant = hivm::FixpipePreQuantMode::NO_QUANT;
+             auto dstElem = dstTy.getElementType();
+             if (dstElem.isF16())
+               preQuant = hivm::FixpipePreQuantMode::F322F16;
+             else if (dstElem.isBF16())
+               preQuant = hivm::FixpipePreQuantMode::F322BF16;
+             self.create<hivm::FixpipeOp>(
+                 TypeRange{}, srcMem, dstMem,
+                 hivm::FixpipeDMAModeAttr::get(ctx, dma),
+                 hivm::FixpipeDualDstModeAttr(), hivm::FixpipeSubBlockAttr(),
+                 hivm::FixpipePreQuantModeAttr::get(ctx, preQuant),
+                 hivm::FixpipePreReluModeAttr(), BoolAttr(), BoolAttr(), Value{});
+           });
+}

@@ -663,6 +663,53 @@ static void legalizeTvPtrSignature(triton::FuncOp func) {
 }
 
 namespace {
+struct TileCubeLaunchToHIVM : OpRewritePattern<tile::CubeLaunchOp> {
+  using OpRewritePattern<tile::CubeLaunchOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(tile::CubeLaunchOp op,
+                                PatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    Value a = getAsMemRef(op.getA(), rewriter);
+    Value b = getAsMemRef(op.getB(), rewriter);
+    Value acc = getAsMemRef(op.getAcc(), rewriter);
+    auto aTy = dyn_cast<MemRefType>(a.getType());
+    auto bTy = dyn_cast<MemRefType>(b.getType());
+    auto cTy = dyn_cast<MemRefType>(acc.getType());
+    if (!aTy || !bTy || !cTy || aTy.getRank() != 2 || bTy.getRank() != 2 ||
+        cTy.getRank() != 2)
+      return rewriter.notifyMatchFailure(op, "MMAD expects rank-2 L1/L0C buffers");
+
+    int64_t M = aTy.getShape()[0];
+    int64_t K = aTy.getShape()[1];
+    int64_t N = bTy.getShape()[1];
+    auto indexTy = rewriter.getIndexType();
+    Value init = rewriter.create<arith::ConstantIntOp>(
+        loc, op.getInit().has_value() ? 1 : 0, 1);
+    Value realM = rewriter.create<arith::ConstantIndexOp>(loc, M);
+    Value realK = rewriter.create<arith::ConstantIndexOp>(loc, K);
+    Value realN = rewriter.create<arith::ConstantIndexOp>(loc, N);
+    auto unit = rewriter.getUnitAttr();
+    auto toTensor = [&](Value mem, bool writable) -> Value {
+      auto memTy = cast<MemRefType>(mem.getType());
+      auto tTy = RankedTensorType::get(memTy.getShape(),
+                                       memTy.getElementType());
+      return rewriter.create<bufferization::ToTensorOp>(loc, tTy, mem,
+                                                        /*restrict=*/true,
+                                                        writable);
+    };
+    Value aTensor = toTensor(a, /*writable=*/false);
+    Value bTensor = toTensor(b, /*writable=*/false);
+    rewriter.create<hivm::MmadL1Op>(
+        loc, TypeRange{}, aTensor, bTensor, init, realM, realK, realN, acc,
+        Value{},
+        op.getTransposeA().has_value() ? unit : UnitAttr{},
+        op.getTransposeB().has_value() ? unit : UnitAttr{},
+        UnitAttr{}, UnitAttr{});
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
 struct TileLoadFromView : OpRewritePattern<tile::LoadOp> {
   using OpRewritePattern<tile::LoadOp>::OpRewritePattern;
   LogicalResult matchAndRewrite(tile::LoadOp op, PatternRewriter &rewriter) const override {
@@ -687,7 +734,7 @@ struct CommonIRTensorViewToHIVMPass
   void runOnOperation() override {
     getOperation().walk([](triton::FuncOp func) { legalizeTvPtrSignature(func); });
     RewritePatternSet patterns(&getContext());
-    patterns.add<TileLoadFromView, TileStoreToView>(&getContext());
+    patterns.add<TileLoadFromView, TileStoreToView, TileCubeLaunchToHIVM>(&getContext());
     if (failed(applyPatternsAndFoldGreedily(getOperation(), std::move(patterns))))
       return signalPassFailure();
   }

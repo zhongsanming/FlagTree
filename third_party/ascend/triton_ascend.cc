@@ -481,6 +481,7 @@ void init_buffer_ir(py::module &&m);
 // 3.5 CommonIR DSA builder bindings (defined in tle_dsa/tle_ir.cc).
 void init_tle_dsa_ir(py::module &&m);
 void init_tle_tensorview_ir(py::module &&m);
+void init_tle_fixpipe_ir(py::module &&m);
 
 void init_triton_ascend(py::module &&m) {
   py::module_ libtriton = py::module_::import("triton._C.libtriton");
@@ -526,4 +527,5 @@ void init_triton_ascend(py::module &&m) {
   // Attach the 3.5 CommonIR DSA builders to the main TritonOpBuilder class.
   init_tle_dsa_ir(m.def_submodule("tle_dsa"));
   init_tle_tensorview_ir(m.def_submodule("tle_dsa"));
+  init_tle_fixpipe_ir(m.def_submodule("tle_dsa"));
 }
