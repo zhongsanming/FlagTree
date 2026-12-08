@@ -600,11 +600,7 @@ static LogicalResult lowerViewStore(tile::StoreOp op,
   Value offset =
       emitViewGeometry(rewriter, loc, info, op.getIndices(), &validLengths);
   Value gm = emitViewGmTile(rewriter, loc, info, offset);
-  Value ub = rewriter.create<memref::AllocOp>(
-      loc, makeSpaceMemref(rewriter.getContext(), info.tile, info.elementType,
-                           srcSpace));
   Value gmSub = emitPrefixSubview(rewriter, loc, gm, validLengths);
-  Value ubSub = emitPrefixSubview(rewriter, loc, ub, validLengths);
 
   SmallVector<OpFoldResult> offsets;
   SmallVector<OpFoldResult> sizes;
@@ -617,9 +613,8 @@ static LogicalResult lowerViewStore(tile::StoreOp op,
   Value slice = rewriter.create<tensor::ExtractSliceOp>(
       loc, op.getSrc(), offsets, sizes, strides);
   auto materialize = rewriter.create<bufferization::MaterializeInDestinationOp>(
-      loc, slice, ubSub);
+      loc, slice, gmSub);
   materialize->setAttr("writable", rewriter.getUnitAttr());
-  rewriter.create<hivm::StoreOp>(loc, TypeRange{}, ubSub, gmSub);
   rewriter.eraseOp(op);
   return success();
 }
