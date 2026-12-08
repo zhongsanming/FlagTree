@@ -89,3 +89,29 @@ UB + hivm.hir.store.
 - logs/tensorview-ir/matmul_kernel.{ttir,ttadapter,bcmlir,npubin}
 - logs/tensorview-ir/flir_tensorview.patch
 - third_party/ascend/patches/npuir-mmad-ping-pong.patch
+
+
+## Backend constraint (2026-12-08)
+
+CANN 9.3.0.P257 runs these passes inside its prebuilt bishengir-compile:
+
+- hivm-flatten-ops (pass 29)
+- convert-hfusion-to-hivm (pass 36, creates hivm.hir.mmadL1)
+- hivm-normalize-matmul (pass 40)
+
+A Triton-side hivm.hir.mmadL1 therefore exists before flatten and is
+collapsed to rank 1, so NormalizeMatmul fails to extract M/K/N. Explicit
+L0C/UB buffers also fail bufferization with read-before-first-write.
+Patching the vendored AscendNPU-IR does not change CANN prebuilt passes.
+
+The chosen resolution is to build our own BiShengIR toolchain from the
+pinned AscendNPU-IR (efb714158) via TRITON_BUILD_NPUIR=ON, then:
+
+1. Patch hivm-flatten-ops to preserve the TLE MMAD path (skip
+   hivm.hir.copy to L1, hivm.hir.mmadL1, and hivm.hir.fixpipe).
+2. Emit the MMAD with tensor A/B/C and use its result in the Fixpipe, so it
+   matches CANN canonical post-conversion form.
+3. Rebuild the custom compiler incrementally and stage the payload.
+
+Current status: custom NPUIR build started in the background; FlagTree
+TRITON_BUILD_NPUIR is now overridable from the environment.

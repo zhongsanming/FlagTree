@@ -110,7 +110,7 @@ def _build_bishengir():
         str(build_root / "bishengir"),
         "-t",
         "-j",
-        "32",
+        os.environ.get("TRITON_NPUIR_BUILD_JOBS", "32"),
         "-r",
         f"--bisheng-compiler={bisheng_bin}",
         "--build-triton",
