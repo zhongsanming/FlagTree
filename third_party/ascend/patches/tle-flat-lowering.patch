@@ -134,10 +134,10 @@ index 199b25a..3487afb 100644
      rewriter.eraseOp(op);
      return success();
 diff --git a/third_party/ascend/lib/CommonIRToHIVM/TensorViewToHIVM.cpp b/third_party/ascend/lib/CommonIRToHIVM/TensorViewToHIVM.cpp
-index 737bb1e..737084e 100644
+index 737bb1e..0d53674 100644
 --- a/third_party/ascend/lib/CommonIRToHIVM/TensorViewToHIVM.cpp
 +++ b/third_party/ascend/lib/CommonIRToHIVM/TensorViewToHIVM.cpp
-@@ -689,22 +689,42 @@ struct TileCubeLaunchToHIVM : OpRewritePattern<tile::CubeLaunchOp> {
+@@ -689,22 +689,52 @@ struct TileCubeLaunchToHIVM : OpRewritePattern<tile::CubeLaunchOp> {
      Value realK = rewriter.create<arith::ConstantIndexOp>(loc, K);
      Value realN = rewriter.create<arith::ConstantIndexOp>(loc, N);
      auto unit = rewriter.getUnitAttr();
@@ -148,48 +148,88 @@ index 737bb1e..737084e 100644
 -      return rewriter.create<bufferization::ToTensorOp>(loc, tTy, mem,
 -                                                        /*restrict=*/true,
 -                                                        writable);
-+    auto flatten = [&](Value mem) -> Value {
-+  if (auto cast = mem.getDefiningOp<UnrealizedConversionCastOp>()) {
-+    if (cast->getNumOperands() == 1) {
-+      Value inner = cast.getOperand(0);
-+      if (auto srcTy = dyn_cast<MemRefType>(inner.getType())) {
-+        if (srcTy.getRank() == 1)
-+          return inner;
-+      } else {
-+        Value converted = getAsMemRef(inner, rewriter);
-+        if (auto srcTy = dyn_cast<MemRefType>(converted.getType()))
-+          if (srcTy.getRank() == 1)
-+            return converted;
-+      }
-+    }
-+  }
-+      auto ty = dyn_cast<MemRefType>(mem.getType());
-+      if (!ty || ty.getRank() <= 1 || !ty.hasStaticShape())
++    auto to2DTensor = [&](Value mem, Type bufType) -> Value {
++      auto memTy = dyn_cast<MemRefType>(mem.getType());
++      auto bufTy = dyn_cast<tile::BufType>(bufType);
++      if (!memTy || !bufTy)
 +        return mem;
-+      ReassociationIndices group;
-+      for (int64_t i = 0; i < ty.getRank(); ++i)
-+        group.push_back(i);
-+      SmallVector<ReassociationIndices> reassoc{group};
-+      auto flatTy = memref::CollapseShapeOp::computeCollapsedType(ty, reassoc);
-+      return rewriter.create<memref::CollapseShapeOp>(loc, flatTy, mem,
-+                                                      reassoc);
++      auto shape = llvm::SmallVector<int64_t>(bufTy.getShape());
++      if (shape.size() != 2)
++        return mem;
++      auto tTy = RankedTensorType::get(shape, memTy.getElementType());
++      if (memTy.getRank() == 2)
++        return rewriter.create<bufferization::ToTensorOp>(
++            loc, tTy, mem, /*restrict=*/true, /*writable=*/false);
++      if (memTy.getRank() != 1)
++        return mem;
++      auto flatTy = RankedTensorType::get({memTy.getNumElements()},
++                                          memTy.getElementType());
++      Value flat = rewriter.create<bufferization::ToTensorOp>(
++          loc, flatTy, mem, /*restrict=*/true, /*writable=*/false);
++      ReassociationIndices group{0, 1};
++      return rewriter.create<tensor::ExpandShapeOp>(
++          loc, tTy, flat, ArrayRef<ReassociationIndices>{group});
      };
 -    Value aTensor = toTensor(a, /*writable=*/false);
 -    Value bTensor = toTensor(b, /*writable=*/false);
 -    rewriter.create<hivm::MmadL1Op>(
 -        loc, TypeRange{}, aTensor, bTensor, init, realM, realK, realN, acc,
 -        Value{},
-+    Value aFlat = flatten(a);
-+    Value bFlat = flatten(b);
-+    Value cFlat = flatten(acc);
++    Value aView = to2DTensor(a, op.getA().getType());
++    Value bView = to2DTensor(b, op.getB().getType());
++    Value cView = to2DTensor(acc, op.getAcc().getType());
 +    auto mmad = rewriter.create<hivm::MmadL1Op>(
-+        loc, TypeRange{}, aFlat, bFlat, init, realM, realK, realN, cFlat,
++        loc, TypeRange{cView.getType()}, aView, bView, init, realM, realK,
++        realN, cView,
 +        /*per_channel_bias=*/Value{},
          op.getTransposeA().has_value() ? unit : UnitAttr{},
          op.getTransposeB().has_value() ? unit : UnitAttr{},
 -        UnitAttr{}, UnitAttr{});
 +        /*enable_HF32=*/UnitAttr{}, /*enable_I4=*/UnitAttr{});
 +    mmad->setAttr("already_set_real_mkn", rewriter.getUnitAttr());
++    auto rewire = [&](hivm::FixpipeOp fp) {
++      Value src = fp.getSrc();
++      bool match = (src == acc);
++      if (!match) {
++        if (auto cast = src.getDefiningOp<UnrealizedConversionCastOp>())
++          match = cast->getNumOperands() == 1 &&
++                  cast->getOperand(0) == op.getAcc();
++      }
++      if (match)
++        fp.getSrcMutable().assign(mmad.getResult(0));
++    };
++    if (Block *block = op->getBlock())
++      block->walk(rewire);
      rewriter.eraseOp(op);
      return success();
    }
+diff --git a/third_party/ascend/tle_dsa/tle_tensorview_ir.cc b/third_party/ascend/tle_dsa/tle_tensorview_ir.cc
+index 8be562d..00d5002 100644
+--- a/third_party/ascend/tle_dsa/tle_tensorview_ir.cc
++++ b/third_party/ascend/tle_dsa/tle_tensorview_ir.cc
+@@ -123,6 +123,16 @@ static MemRefType bufToMemRef(mlir::triton::tile::BufType ty) {
+       hivm::AddressSpaceAttr::get(ctx, toHivmSpace(ty.getMemorySpace())));
+ }
+ 
++static MemRefType bufToFlatMemRef(mlir::triton::tile::BufType ty) {
++  auto *ctx = ty.getElementType().getContext();
++  int64_t n = 1;
++  for (auto d : ty.getShape())
++    n *= d;
++  return MemRefType::get(
++      {n}, ty.getElementType(), MemRefLayoutAttrInterface{},
++      hivm::AddressSpaceAttr::get(ctx, toHivmSpace(ty.getMemorySpace())));
++}
++
+ void init_tle_fixpipe_ir(py::module &&m) {
+   auto *cls = ir::getBuilderClass();
+   cls->def("create_tile_fixpipe",
+@@ -133,7 +143,7 @@ void init_tle_fixpipe_ir(py::module &&m) {
+              if (!srcTy || !dstTy)
+                throw py::value_error("tile_fixpipe expects tile buffers");
+              auto *ctx = self.getBuilder().getContext();
+-             auto srcMemTy = bufToMemRef(srcTy);
++             auto srcMemTy = bufToFlatMemRef(srcTy);
+              auto dstMemTy = bufToMemRef(dstTy);
+              Value srcMem = self
+                                 .create<UnrealizedConversionCastOp>(

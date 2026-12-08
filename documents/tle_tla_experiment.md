@@ -203,3 +203,18 @@ Next options: emit the fractal view directly for the explicit MMAD, or extend
 the convert-layout utilities to handle rank 1.
 
 The vendor tensor baseline still passes (maxdiff 0.0078125 on this run).
+
+
+## 2D-view / tensor-view attempts (2026-12-08)
+
+- 2D memref views + vendor convert-layout: crashes in
+  InsertConvertLayoutAroundMmadL1 on memref operands.
+- 2D tensor views + fixpipe rewire: convert-layout runs, but the final
+  memory plan reports read-before-write on the L0C alloc because the MMAD
+  writes a tensor view and the alias chain is not recognized.
+- Flat 1D memref (previous checkpoint): reaches device codegen, but the A5
+  mma_tile template requires fractal layouts and device codegen fails.
+
+FlagTree-only next option: do not pre-create the Fixpipe; let the vendor
+insert-fixpipe consume the MMAD result (tensor path). Alternatively, keep the
+explicit Fixpipe and add the alias/metadata the memory planner needs.

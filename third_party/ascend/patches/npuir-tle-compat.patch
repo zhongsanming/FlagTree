@@ -263,14 +263,51 @@ index d64279114..e493391f0 100644
  
    if (getPerChannelBias()) {
      auto biasLayoutAttr = getOperandBiasLayout();
+diff --git a/bishengir/lib/Dialect/HIVM/Transforms/AlignBuffer/EnableStrideAlign.cpp b/bishengir/lib/Dialect/HIVM/Transforms/AlignBuffer/EnableStrideAlign.cpp
+index 50c0c7940..c9b4d4f58 100644
+--- a/bishengir/lib/Dialect/HIVM/Transforms/AlignBuffer/EnableStrideAlign.cpp
++++ b/bishengir/lib/Dialect/HIVM/Transforms/AlignBuffer/EnableStrideAlign.cpp
+@@ -747,6 +747,14 @@ void EnableStrideAlignPass::runOnOperation() {
+   mod->walk([&](func::FuncOp funcOp) {
+     if (failedPass || hacc::utils::isHost(funcOp))
+       return WalkResult::advance();
++    // TLE: skip explicit tile.cube_launch functions.
++    bool hasExplicitMmad = false;
++    funcOp.walk([&](Operation *op) {
++      if (op->getName().getStringRef() == "hivm.hir.mmadL1")
++        hasExplicitMmad = true;
++    });
++    if (hasExplicitMmad)
++      return WalkResult::advance();
+ 
+     if (!isMarkStrideForAiv) {
+       funcOp->walk([&](hivm::FixpipeOp op) {
 diff --git a/bishengir/lib/Dialect/HIVM/Transforms/AlignBuffer/MarkStrideAlign.cpp b/bishengir/lib/Dialect/HIVM/Transforms/AlignBuffer/MarkStrideAlign.cpp
-index f492bbb6c..5a8153182 100644
+index f492bbb6c..6d425ea3b 100644
 --- a/bishengir/lib/Dialect/HIVM/Transforms/AlignBuffer/MarkStrideAlign.cpp
 +++ b/bishengir/lib/Dialect/HIVM/Transforms/AlignBuffer/MarkStrideAlign.cpp
-@@ -855,6 +855,12 @@ void MarkStrideAlignPass::runOnOperation() {
+@@ -845,6 +845,14 @@ void MarkStrideAlignPass::runOnOperation() {
+   auto funcOp = getOperation();
+   if (hacc::utils::isHost(funcOp))
+     return;
++  // TLE: skip stride-align analysis for explicit tile.cube_launch kernels.
++  bool hasExplicitMmad = false;
++  funcOp.walk([&](Operation *op) {
++    if (op->getName().getStringRef() == "hivm.hir.mmadL1")
++      hasExplicitMmad = true;
++  });
++  if (hasExplicitMmad)
++    return;
+ 
+   auto moduleOp = funcOp->getParentOfType<ModuleOp>();
+   bool archIsRegbased = hacc::utils::isRegBasedArch(moduleOp);
+@@ -855,6 +863,15 @@ void MarkStrideAlignPass::runOnOperation() {
      if (!isa<HIVMStructuredOp>(op)) {
        return WalkResult::advance();
      }
++    if (isa<hivm::MmadL1Op, hivm::FixpipeOp>(op)) {
++      return WalkResult::advance();
++    }
 +    // TLE: skip ops that are not fully bufferized yet (explicit MMAD path).
 +    if (llvm::any_of(op->getOperandTypes(), [](Type t) {
 +          return isa<RankedTensorType>(t);
@@ -280,7 +317,7 @@ index f492bbb6c..5a8153182 100644
      if (noNeedAlign(op)) {
        return WalkResult::advance();
      }
-@@ -868,6 +874,7 @@ void MarkStrideAlignPass::runOnOperation() {
+@@ -868,6 +885,7 @@ void MarkStrideAlignPass::runOnOperation() {
        return WalkResult::advance();
      }
  
@@ -288,22 +325,6 @@ index f492bbb6c..5a8153182 100644
      if (isa<CustomOp, CustomMacroOp>(op)) {
        ArrayAttr argAttrs =
            op->getAttrOfType<ArrayAttr>(CustomOp::kArgAttrsName);
-diff --git a/bishengir/lib/Dialect/HIVM/Transforms/ConvertLayout/InsertConvertLayout.cpp b/bishengir/lib/Dialect/HIVM/Transforms/ConvertLayout/InsertConvertLayout.cpp
-index b5e2c6694..6e894cf56 100644
---- a/bishengir/lib/Dialect/HIVM/Transforms/ConvertLayout/InsertConvertLayout.cpp
-+++ b/bishengir/lib/Dialect/HIVM/Transforms/ConvertLayout/InsertConvertLayout.cpp
-@@ -343,6 +343,11 @@ struct InsertConvertLayoutAroundMmadL1 : public OpRewritePattern<MmadL1Op> {
- 
-   LogicalResult matchAndRewrite(MmadL1Op op,
-                                 PatternRewriter &rewriter) const override {
-+    // TLE: explicit tile.cube_launch MMADs use flat memref operands.
-+    if (!isa<RankedTensorType>(op.getA().getType()) ||
-+        !isa<RankedTensorType>(op.getB().getType()) ||
-+        !isa<RankedTensorType>(op.getC().getType()))
-+      return rewriter.notifyMatchFailure(op, "TLE: non-tensor MMAD operands");
-     // Cast to interface to get layout info
-     auto opWithLayout = dyn_cast<OpWithLayoutInterface>(op.getOperation());
-     if (!opWithLayout) {
 diff --git a/bishengir/lib/Dialect/HIVM/Transforms/FlattenOps.cpp b/bishengir/lib/Dialect/HIVM/Transforms/FlattenOps.cpp
 index ea97d35a4..cc445a86c 100644
 --- a/bishengir/lib/Dialect/HIVM/Transforms/FlattenOps.cpp
