@@ -153,10 +153,60 @@ index d39a1c3aa..7d20d6007 100644
  
    // check pad value
 diff --git a/bishengir/lib/Dialect/HIVM/IR/HIVMMacroOps.cpp b/bishengir/lib/Dialect/HIVM/IR/HIVMMacroOps.cpp
-index 18a9480f4..3f7ba39dd 100644
+index 18a9480f4..afe95e7be 100644
 --- a/bishengir/lib/Dialect/HIVM/IR/HIVMMacroOps.cpp
 +++ b/bishengir/lib/Dialect/HIVM/IR/HIVMMacroOps.cpp
-@@ -584,10 +584,10 @@ void MmadL1Op::build(OpBuilder &odsBuilder, OperationState &odsState,
+@@ -358,6 +358,8 @@ getLocalMatmulOperandALayoutImpl(Operation *operation) {
+ 
+   bool isTranspose = op.isMatmulATransposed();
+   switch (*rank) {
++  case kDimOne:
++    return DataLayoutAttr::get(op->getContext(), DataLayout::ND);
+   case kDimTwo:
+   case kDimThree: {
+     DataLayout expected = isTranspose ? DataLayout::nZ : DataLayout::zN;
+@@ -389,6 +391,8 @@ getLocalMatmulOperandBLayoutImpl(Operation *operation) {
+ 
+   bool isTranspose = op.isMatmulBTransposed();
+   switch (*rank) {
++  case kDimOne:
++    return DataLayoutAttr::get(op->getContext(), DataLayout::ND);
+   case kDimTwo:
+   case kDimThree: {
+     DataLayout expected = isTranspose ? DataLayout::nZ : DataLayout::zN;
+@@ -419,6 +423,8 @@ getLocalMatmulOperandCLayoutImpl(Operation *operation) {
+     return failure();
+ 
+   switch (*rank) {
++  case kDimOne:
++    return DataLayoutAttr::get(op->getContext(), DataLayout::ND);
+   case kDimTwo:
+   case kDimThree:
+     return DataLayoutAttr::get(op->getContext(), DataLayout::DOTC_ND);
+@@ -436,16 +442,16 @@ getLocalMatmulOperandsCurrentLayoutImpl(Operation *operation) {
+   llvm::SmallDenseMap<Value, DataLayoutAttr> valLayoutMap;
+ 
+   auto aLayoutAttr = op.getOperandALayout();
+-  assert(succeeded(aLayoutAttr) && "Cannot get layout for Matrix A");
+-  valLayoutMap[op.getMatmulA()] = *aLayoutAttr;
++  if (succeeded(aLayoutAttr))
++    valLayoutMap[op.getMatmulA()] = *aLayoutAttr;
+ 
+   auto bLayoutAttr = op.getOperandBLayout();
+-  assert(succeeded(bLayoutAttr) && "Cannot get layout for Matrix B");
+-  valLayoutMap[op.getMatmulB()] = *bLayoutAttr;
++  if (succeeded(bLayoutAttr))
++    valLayoutMap[op.getMatmulB()] = *bLayoutAttr;
+ 
+   auto cLayoutAttr = op.getOperandCLayout();
+-  assert(succeeded(cLayoutAttr) && "Cannot get layout for Matrix C");
+-  valLayoutMap[op.getMatmulC()] = *cLayoutAttr;
++  if (succeeded(cLayoutAttr))
++    valLayoutMap[op.getMatmulC()] = *cLayoutAttr;
+ 
+   return valLayoutMap;
+ }
+@@ -584,10 +590,10 @@ void MmadL1Op::build(OpBuilder &odsBuilder, OperationState &odsState,
                       UnitAttr a_transpose, UnitAttr b_transpose,
                       UnitAttr enable_HF32, UnitAttr enable_i4) {
    build(odsBuilder, odsState, result_tensors, a, b, init_condition, real_m,
@@ -171,7 +221,7 @@ index 18a9480f4..3f7ba39dd 100644
  }
  
  int MmadL1Op::getNumSyncRelatedArgs() { return 7; }
-@@ -1087,10 +1087,10 @@ void BatchMmadL1Op::build(OpBuilder &odsBuilder, OperationState &odsState,
+@@ -1087,10 +1093,10 @@ void BatchMmadL1Op::build(OpBuilder &odsBuilder, OperationState &odsState,
                            UnitAttr a_transpose, UnitAttr b_transpose,
                            UnitAttr enable_HF32, UnitAttr enable_i4) {
    build(odsBuilder, odsState, result_tensors, a, b, init_condition, real_m,
@@ -186,6 +236,33 @@ index 18a9480f4..3f7ba39dd 100644
  }
  
  int BatchMmadL1Op::getNumSyncRelatedArgs() { return 7; }
+diff --git a/bishengir/lib/Dialect/HIVM/IR/OpLayoutInterface/GetOperandsLayout.cpp b/bishengir/lib/Dialect/HIVM/IR/OpLayoutInterface/GetOperandsLayout.cpp
+index d64279114..e493391f0 100644
+--- a/bishengir/lib/Dialect/HIVM/IR/OpLayoutInterface/GetOperandsLayout.cpp
++++ b/bishengir/lib/Dialect/HIVM/IR/OpLayoutInterface/GetOperandsLayout.cpp
+@@ -31,16 +31,16 @@ MmadL1Op::getOperandsCurrentLayout() {
+   llvm::SmallDenseMap<Value, DataLayoutAttr> valLayoutMap;
+ 
+   auto aLayoutAttr = getOperandALayout();
+-  assert(succeeded(aLayoutAttr) && "Cannot get layout for Matrix A");
+-  valLayoutMap[getDpsInputOperand(0)->get()] = *aLayoutAttr;
++  if (succeeded(aLayoutAttr))
++    valLayoutMap[getDpsInputOperand(0)->get()] = *aLayoutAttr;
+ 
+   auto bLayoutAttr = getOperandBLayout();
+-  assert(succeeded(bLayoutAttr) && "Cannot get layout for Matrix B");
+-  valLayoutMap[getDpsInputOperand(1)->get()] = *bLayoutAttr;
++  if (succeeded(bLayoutAttr))
++    valLayoutMap[getDpsInputOperand(1)->get()] = *bLayoutAttr;
+ 
+   auto cLayoutAttr = getOperandCLayout();
+-  assert(succeeded(cLayoutAttr) && "Cannot get layout for Matrix C");
+-  valLayoutMap[getDpsInitOperand(0)->get()] = *cLayoutAttr;
++  if (succeeded(cLayoutAttr))
++    valLayoutMap[getDpsInitOperand(0)->get()] = *cLayoutAttr;
+ 
+   if (getPerChannelBias()) {
+     auto biasLayoutAttr = getOperandBiasLayout();
 diff --git a/bishengir/lib/Dialect/HIVM/Transforms/AlignBuffer/MarkStrideAlign.cpp b/bishengir/lib/Dialect/HIVM/Transforms/AlignBuffer/MarkStrideAlign.cpp
 index f492bbb6c..5a8153182 100644
 --- a/bishengir/lib/Dialect/HIVM/Transforms/AlignBuffer/MarkStrideAlign.cpp
@@ -212,14 +289,14 @@ index f492bbb6c..5a8153182 100644
        ArrayAttr argAttrs =
            op->getAttrOfType<ArrayAttr>(CustomOp::kArgAttrsName);
 diff --git a/bishengir/lib/Dialect/HIVM/Transforms/ConvertLayout/InsertConvertLayout.cpp b/bishengir/lib/Dialect/HIVM/Transforms/ConvertLayout/InsertConvertLayout.cpp
-index b5e2c6694..7f19dba87 100644
+index b5e2c6694..6e894cf56 100644
 --- a/bishengir/lib/Dialect/HIVM/Transforms/ConvertLayout/InsertConvertLayout.cpp
 +++ b/bishengir/lib/Dialect/HIVM/Transforms/ConvertLayout/InsertConvertLayout.cpp
 @@ -343,6 +343,11 @@ struct InsertConvertLayoutAroundMmadL1 : public OpRewritePattern<MmadL1Op> {
  
    LogicalResult matchAndRewrite(MmadL1Op op,
                                  PatternRewriter &rewriter) const override {
-+    // TLE: explicit tile.cube_launch MMADs use ND memref operands.
++    // TLE: explicit tile.cube_launch MMADs use flat memref operands.
 +    if (!isa<RankedTensorType>(op.getA().getType()) ||
 +        !isa<RankedTensorType>(op.getB().getType()) ||
 +        !isa<RankedTensorType>(op.getC().getType()))
@@ -322,3 +399,37 @@ index 52326e8a4..65167fa42 100644
    }
    return success();
  }
+diff --git a/bishengir/lib/Dialect/HIVM/Utils/Utils.cpp b/bishengir/lib/Dialect/HIVM/Utils/Utils.cpp
+index 055fe3b7d..5f6d45592 100644
+--- a/bishengir/lib/Dialect/HIVM/Utils/Utils.cpp
++++ b/bishengir/lib/Dialect/HIVM/Utils/Utils.cpp
+@@ -1350,6 +1350,10 @@ std::vector<std::pair<Value, Value>> getOperationAliasInfo(Operation *op) {
+       .Case([&](hivm::BitcastOp op) {
+         result.emplace_back(op.getResult(), op.getSrc());
+       })
++      .Case([&](UnrealizedConversionCastOp op) {
++        if (op->getNumOperands() == 1 && op->getNumResults() == 1)
++          result.emplace_back(op.getResult(0), op.getOperand(0));
++      })
+       .Case([&](memref::CastOp op) {
+         result.emplace_back(op.getResult(), op.getViewSource());
+       })
+diff --git a/bishengir/lib/Dialect/Tensor/Transforms/PropagateReshape.cpp b/bishengir/lib/Dialect/Tensor/Transforms/PropagateReshape.cpp
+index edcc428d0..f678abfc0 100644
+--- a/bishengir/lib/Dialect/Tensor/Transforms/PropagateReshape.cpp
++++ b/bishengir/lib/Dialect/Tensor/Transforms/PropagateReshape.cpp
+@@ -63,6 +63,14 @@ static bool hasScopeOperation(func::FuncOp function) {
+ 
+ void PropagateReshapePass::runOnOperation() {
+   func::FuncOp f = getOperation();
++  // TLE: skip for explicit tile.cube_launch MMADs.
++  bool hasExplicitMmad = false;
++  f.walk([&](Operation *op) {
++    if (op->getName().getStringRef() == "hivm.hir.mmadL1")
++      hasExplicitMmad = true;
++  });
++  if (hasExplicitMmad)
++    return;
+   MLIRContext *context = &getContext();
+ 
+   PropagateReshapeOptions options;

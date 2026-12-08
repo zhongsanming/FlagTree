@@ -189,3 +189,17 @@ temp (source default 2D -> result UB 1D), which the verifier rejects.
 
 The runnable baseline remains the vendor tensor path; it passes on the
 current build.
+
+
+## All-1D reaches device codegen (2026-12-08)
+
+With flat buffers, unrealized_conversion_cast alias tracking, memory-plan
+tolerance, and a propagate-reshape skip, the explicit path reaches device
+codegen. The A5 mma_tile template rejects the flat MMAD because it needs
+fractal L1/L0C layouts. Re-enabling the vendor convert-layout for flat MMADs
+crashes in computeMixedNDToFractalShape, which assumes rank 2/4.
+
+Next options: emit the fractal view directly for the explicit MMAD, or extend
+the convert-layout utilities to handle rank 1.
+
+The vendor tensor baseline still passes (maxdiff 0.0078125 on this run).
