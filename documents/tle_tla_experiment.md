@@ -139,3 +139,24 @@ convert-hfusion-to-hivm.
 Recommendation: keep the explicit lowering behind a flag and use the vendor
 tensor/linalg path for the runnable example, or continue patching the final
 pipeline (higher risk).
+
+
+## Custom compiler: runnable tensor baseline (2026-12-08)
+
+The vendor tensor path (tl.load + tl.dot + TV store) passes with the custom
+compiler: M=N=K=128, tile 64x64, maxdiff 0.0078125, allclose True.
+The final IR contains the Cube mmadL1 and Fixpipe inserted by CANN.
+
+## Explicit path status
+
+With the custom compiler and compatibility patches, the explicit
+tile.cube_launch/tile_fixpipe lowering now reaches the canonical tensor form
+(to_tensor -> mmadL1 with tensor result -> Fixpipe). It gets through flatten,
+NormalizeMatmul, layout inference, convert-layout insertion, mix-CV
+verification, and the copy verifiers. It currently crashes in
+MarkStrideAlignPass while processing the explicit form, and several later
+vendor passes still assume the canonical pipeline-created ops.
+
+Recommendation: use the tensor baseline for the runnable evaluation and keep
+the explicit lowering/compiler work as experimental, unless we continue the
+vendor pass-by-pass effort.

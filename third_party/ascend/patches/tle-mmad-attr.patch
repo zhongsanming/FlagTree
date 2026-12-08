@@ -1,33 +1,59 @@
 diff --git a/third_party/ascend/lib/CommonIRToHIVM/TensorViewToHIVM.cpp b/third_party/ascend/lib/CommonIRToHIVM/TensorViewToHIVM.cpp
-index 737bb1e..74beb76 100644
+index 737bb1e..111e08c 100644
 --- a/third_party/ascend/lib/CommonIRToHIVM/TensorViewToHIVM.cpp
 +++ b/third_party/ascend/lib/CommonIRToHIVM/TensorViewToHIVM.cpp
-@@ -689,22 +689,14 @@ struct TileCubeLaunchToHIVM : OpRewritePattern<tile::CubeLaunchOp> {
-     Value realK = rewriter.create<arith::ConstantIndexOp>(loc, K);
-     Value realN = rewriter.create<arith::ConstantIndexOp>(loc, N);
-     auto unit = rewriter.getUnitAttr();
--    auto toTensor = [&](Value mem, bool writable) -> Value {
--      auto memTy = cast<MemRefType>(mem.getType());
--      auto tTy = RankedTensorType::get(memTy.getShape(),
--                                       memTy.getElementType());
+@@ -693,18 +693,49 @@ struct TileCubeLaunchToHIVM : OpRewritePattern<tile::CubeLaunchOp> {
+       auto memTy = cast<MemRefType>(mem.getType());
+       auto tTy = RankedTensorType::get(memTy.getShape(),
+                                        memTy.getElementType());
 -      return rewriter.create<bufferization::ToTensorOp>(loc, tTy, mem,
--                                                        /*restrict=*/true,
--                                                        writable);
--    };
--    Value aTensor = toTensor(a, /*writable=*/false);
--    Value bTensor = toTensor(b, /*writable=*/false);
++      Value src = mem;
++      if (memTy.getMemorySpace()) {
++        auto defaultTy = MemRefType::get(memTy.getShape(),
++                                         memTy.getElementType(),
++                                         memTy.getLayout(), Attribute{});
++        src = rewriter.create<memref::MemorySpaceCastOp>(loc, defaultTy, mem);
++      }
++      return rewriter.create<bufferization::ToTensorOp>(loc, tTy, src,
+                                                         /*restrict=*/true,
+                                                         writable);
+     };
+     Value aTensor = toTensor(a, /*writable=*/false);
+     Value bTensor = toTensor(b, /*writable=*/false);
 -    rewriter.create<hivm::MmadL1Op>(
 -        loc, TypeRange{}, aTensor, bTensor, init, realM, realK, realN, acc,
 -        Value{},
++    Value cTensor = toTensor(acc, /*writable=*/true);
 +    auto mmad = rewriter.create<hivm::MmadL1Op>(
-+        loc, TypeRange{}, a, b, init, realM, realK, realN, acc, Value{},
++        loc, TypeRange{cTensor.getType()}, aTensor, bTensor, init, realM,
++        realK, realN, cTensor, /*per_channel_bias=*/Value{},
          op.getTransposeA().has_value() ? unit : UnitAttr{},
          op.getTransposeB().has_value() ? unit : UnitAttr{},
 -        UnitAttr{}, UnitAttr{});
 +        /*enable_HF32=*/UnitAttr{}, /*enable_I4=*/UnitAttr{});
-+    // hivm-flatten-ops collapses the L1/L0C buffers to rank 1 before
-+    // NormalizeMatmul. M/K/N are already known here, so mark them as set.
-+    mmad->setAttr("already_set_real_mkn", rewriter.getUnitAttr());
++    // The frontend Fixpipe consumes a !tile.buf cast. Rewire every Fixpipe
++    // fed by this accumulator to the MMAD result so the result stays live and
++    // the vendor layout/fixpipe pipeline sees the canonical tensor dataflow.
++    auto rewire = [&](hivm::FixpipeOp fp) {
++      Value src = fp.getSrc();
++      bool match = (src == acc);
++      if (!match) {
++        if (auto cast = src.getDefiningOp<UnrealizedConversionCastOp>())
++          match = cast->getNumOperands() == 1 &&
++                  cast->getOperand(0) == op.getAcc();
++      }
++      if (!match) {
++        auto srcTy = dyn_cast<MemRefType>(src.getType());
++        auto accTy = dyn_cast<MemRefType>(acc.getType());
++        match = srcTy && accTy &&
++                srcTy.getMemorySpace() == accTy.getMemorySpace() &&
++                srcTy.getShape() == accTy.getShape();
++      }
++      if (match)
++        fp.getSrcMutable().assign(mmad.getResult(0));
++    };
++    if (Block *block = op->getBlock())
++      block->walk(rewire);
      rewriter.eraseOp(op);
      return success();
    }
