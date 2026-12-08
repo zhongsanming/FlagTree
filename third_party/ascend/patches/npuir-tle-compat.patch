@@ -186,6 +186,31 @@ index 18a9480f4..3f7ba39dd 100644
  }
  
  int BatchMmadL1Op::getNumSyncRelatedArgs() { return 7; }
+diff --git a/bishengir/lib/Dialect/HIVM/Transforms/AlignBuffer/MarkStrideAlign.cpp b/bishengir/lib/Dialect/HIVM/Transforms/AlignBuffer/MarkStrideAlign.cpp
+index f492bbb6c..5a8153182 100644
+--- a/bishengir/lib/Dialect/HIVM/Transforms/AlignBuffer/MarkStrideAlign.cpp
++++ b/bishengir/lib/Dialect/HIVM/Transforms/AlignBuffer/MarkStrideAlign.cpp
+@@ -855,6 +855,12 @@ void MarkStrideAlignPass::runOnOperation() {
+     if (!isa<HIVMStructuredOp>(op)) {
+       return WalkResult::advance();
+     }
++    // TLE: skip ops that are not fully bufferized yet (explicit MMAD path).
++    if (llvm::any_of(op->getOperandTypes(), [](Type t) {
++          return isa<RankedTensorType>(t);
++        })) {
++      return WalkResult::advance();
++    }
+     if (noNeedAlign(op)) {
+       return WalkResult::advance();
+     }
+@@ -868,6 +874,7 @@ void MarkStrideAlignPass::runOnOperation() {
+       return WalkResult::advance();
+     }
+ 
++
+     if (isa<CustomOp, CustomMacroOp>(op)) {
+       ArrayAttr argAttrs =
+           op->getAttrOfType<ArrayAttr>(CustomOp::kArgAttrsName);
 diff --git a/bishengir/lib/Dialect/HIVM/Transforms/ConvertLayout/InsertConvertLayout.cpp b/bishengir/lib/Dialect/HIVM/Transforms/ConvertLayout/InsertConvertLayout.cpp
 index b5e2c6694..7f19dba87 100644
 --- a/bishengir/lib/Dialect/HIVM/Transforms/ConvertLayout/InsertConvertLayout.cpp

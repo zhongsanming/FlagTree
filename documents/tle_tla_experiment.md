@@ -160,3 +160,18 @@ vendor passes still assume the canonical pipeline-created ops.
 Recommendation: use the tensor baseline for the runnable evaluation and keep
 the explicit lowering/compiler work as experimental, unless we continue the
 vendor pass-by-pass effort.
+
+
+## Explicit path: current stop point (2026-12-08)
+
+The explicit path reaches the canonical tensor form
+(to_tensor(memory_space_cast) -> mmadL1 tensor result -> Fixpipe) and gets
+through the earlier passes. It now crashes in MarkStrideAlignPass (SIGSEGV)
+while walking the explicit MMAD/Fixpipe form, even after skipping tensor-form
+operands. Several later vendor passes still assume the canonical
+pipeline-created ops.
+
+Continuing this route requires a pass-by-pass vendor effort, so the explicit
+path is paused as experimental. The runnable baseline is the vendor tensor
+path (tl.load + tl.dot + TV store), which produces Cube mmadL1 + Fixpipe and
+passes numerically.
