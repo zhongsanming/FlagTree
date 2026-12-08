@@ -336,3 +336,36 @@ AIC-only flow: direct cube-side ND->NZ copy (GM->L1) plus L0C -> GM Fixpipe
 (`..._4d_to_2d_gm`, which exists in the payload).  That removes the vector
 staging copies and the MIX requirement, and should make the explicit
 MMAD+Fixpipe path run end to end.
+
+
+## AIC-only milestone: missing GM->L1 primitive (2026-12-09)
+
+Implementing the AIC-only route exposed a frontend gap:
+
+- `hivm.hir.copy` only supports **UB->UB** and **UB->L1**.  It cannot express
+  a GM->L1 copy at all.  This is why the TLE `tile.copy` from a pointer tensor
+  is lowered as Triton load (registers) -> `to_buffer` (UB) -> `hivm.copy`
+  (UB->L1), i.e. vector work, and why the kernel becomes MIX.
+- The cube-side ND->NZ GM->L1 transfer is a different op:
+  `hivm.hir.nd2nz` (PIPE_MTE2, `CubeCoreTypeTrait`).  The vendor `tl.load` +
+  `tl.dot` path reaches `nd2nz_half` through its block-pointer/dot lowering.
+- TLE has no primitive that produces a GM->L1 `nd2nz` into a `tile.buf`.
+  `tile_load(view, ..., dst_space=L1)` is rejected by `lowerViewLoad`
+  (`dst_space other than UB is unsupported`), and `tile_cube_launch` takes
+  `stage_a`/`stage_b` operands that the lowering currently ignores.
+
+Therefore the AIC-only milestone needs two new TLE-side primitives:
+
+1. `tile_copy`/`tile_nd2nz`: build a GM memref view from the kernel pointer and
+   emit `hivm.hir.nd2nz` into the L1 `tile.buf`.
+2. `tile_fixpipe` with a GM destination: build a GM memref view of the output
+   and emit `hivm.hir.fixpipe` (selects `..._4d_to_2d_gm`).  This removes the
+   UB buffer and the final UB->GM store.
+
+With both, the kernel has only Cube ops (nd2nz, mmadL1, fixpipe) and stays AIC,
+so no MIX split is required.  The shared helper is a pointer+shape+strides ->
+GM memref view, analogous to the existing `tile_cube_launch` dst handling.
+
+Status: vendor path remains green (`maxdiff 0.0039`, `allclose True`); explicit
+path is blocked on these two primitives rather than on template or layout
+issues.
