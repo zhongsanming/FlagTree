@@ -512,3 +512,32 @@ index edcc428d0..f678abfc0 100644
    MLIRContext *context = &getContext();
  
    PropagateReshapeOptions options;
+diff --git a/bishengir/lib/Tools/hivmc/A5/HIVMCMainA5.cpp b/bishengir/lib/Tools/hivmc/A5/HIVMCMainA5.cpp
+index 41c1435dc..bcdf76398 100644
+--- a/bishengir/lib/Tools/hivmc/A5/HIVMCMainA5.cpp
++++ b/bishengir/lib/Tools/hivmc/A5/HIVMCMainA5.cpp
+@@ -364,6 +364,7 @@ bool lowerDeviceToBinary(
+         linkMixKernel(bishengPath, linkerInputs,
+                       tryReplaceExtension(outputFile, "o"), config);
+     if (!finalObjectMaybe) {
++      llvm::errs() << "[TLE] linkMixKernel failed\n";
+       return false;
+     }
+   }
+@@ -398,6 +399,8 @@ translateDeviceKernelToLLVM(const SmallVector<ModuleOp, 2> &modulesToLower,
+     std::unique_ptr<llvm::Module> llvmModule =
+         translateModuleToLLVMIR(m, llvmContext);
+     if (!llvmModule) {
++      llvm::errs() << "[TLE] translateModuleToLLVMIR returned null for target "
++                   << static_cast<int>(target) << "\n";
+       m->emitError(
+           "Failed to translate module from LLVM Dialect IR to BiShengLIR\n");
+     }
+@@ -479,6 +482,7 @@ LogicalResult runDeviceBiShengLIRCompile(
+     std::optional<std::pair<ModuleOp, ModuleOp>> splitMaybe =
+         splitMixModule(mod);
+     if (!splitMaybe) {
++      llvm::errs() << "[TLE] splitMixModule failed\n";
+       return failure();
+     }
+     modulesAfterSplit = {splitMaybe.value().first, splitMaybe.value().second};

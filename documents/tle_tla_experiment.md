@@ -260,3 +260,14 @@ silently before the `.ll` is saved. The LLVM-dialect module is valid and
 contains the expected mma_tile/fixpipe calls, so the next step is to surface
 the translation diagnostic (e.g. run hivmc manually or add an emitError in
 translateDeviceKernelToLLVM).
+
+
+## Device lowering root cause: splitMixModule (2026-12-09)
+
+The device failure is `splitMixModule` returning null because the kernel
+function still has `hivm.func_core_type = #hivm.func_core_type<MIX>` when
+lowering to LLVMIR. The mix-CV splitter does not separate the explicit
+MMAD/Fixpipe into AIC/AIV modules, while the vendor tl.dot baseline does.
+
+Next: integrate the explicit ops into the mix-CV scoping/splitting, or force a
+single-core kernel.
