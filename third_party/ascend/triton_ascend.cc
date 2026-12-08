@@ -74,6 +74,10 @@ void init_triton_ascend_passes_ttir(py::module &&m) {
     pm.addPass(mlir::triton::createCommonIRToHIVMPass());
   });
 
+  m.def("add_commonir_tensorview_to_hivm", [](mlir::PassManager &pm) {
+    pm.addPass(mlir::triton::createCommonIRTensorViewToHIVMPass());
+  });
+
   m.def("add_reduce_sum_strength", [](mlir::PassManager &pm, bool enable,
                                       int32_t splitFactor) {
     pm.addPass(mlir::triton::createReduceSumStrengthPass(enable, splitFactor));

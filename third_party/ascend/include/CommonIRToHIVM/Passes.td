@@ -28,6 +28,20 @@
 
 include "mlir/Pass/PassBase.td"
 
+
+def CommonIRTensorViewToHIVM : Pass<"commonir-tensorview-to-hivm", "mlir::ModuleOp"> {
+  let summary = "Lower TensorView tile.load/store and tv.ptr arguments to HIVM";
+  let constructor = "triton::createCommonIRTensorViewToHIVMPass()";
+  let dependentDialects = [
+    "hivm::HIVMDialect",
+    "triton::tile::CommonIRDialect",
+    "mlir::triton::tv::TensorViewDialect",
+    "mlir::memref::MemRefDialect",
+    "mlir::tensor::TensorDialect",
+    "mlir::triton::TritonDialect",
+  ];
+}
+
 def CommonIRToHIVM : Pass<"commonir-to-hivm", "mlir::ModuleOp"> {
   let summary = "Convert CommonIR dialect to HIVM dialect";
   let constructor = "triton::createCommonIRToHIVMPass()";
