@@ -235,3 +235,18 @@ baseline uses fixpipe_nz2nd_float_to_half_2d_to_2d_gm (L0C->GM) and compiles.
 
 Next: route the explicit fixpipe to GM, or build the UB fixpipe template
 variant.
+
+
+## Correction: UB Fixpipe template exists (2026-12-09)
+
+The `fixpipe_nz2nd_float_to_half_4d_to_2d_ubuf` symbol IS present in
+`meta_op.aic.c310.O2.bc` (verified with `strings`; `llvm-nm` reports zero
+symbols for that wrapper). `mma_tile_half_to_float` is present in both
+c220 and c310 aic templates.
+
+The device failure occurs before the `.ll` is saved by `--save-temps`,
+i.e. in `translateDeviceKernelToLLVM` / device lowering, not in template
+linking. A likely cause is that `InsertLoadStoreForMixCV` was skipped for the
+explicit MMAD, so the L0C->UB Fixpipe crosses the mix cube/vector boundary
+without the required transfer. Re-enabling that pass (or handling the mix-CV
+boundary) is the next debugging step.
