@@ -308,3 +308,31 @@ functions for the explicit kernel.  The GM store is currently a
 recognize as vector work; routing the final store through the canonical
 `hivm.hir.store` (UB -> GM) path, or forcing a pure-AIC L0C->GM drain, should
 let the splitter assign core types correctly.
+
+
+## Root cause of the MIX split: staging copies (2026-12-09)
+
+Comparing the final LLVM-dialect modules of the two runnable paths:
+
+- Vendor `tl.load` + `tl.dot`: the kernel function is **AIC**.  GM->L1 copies
+  lower to the cube-side `nd2nz_half` template; the epilogue store is a
+  `bufferization.materialize_in_destination` into GM.  No MIX kernel, no split.
+- Explicit TLE path: the kernel is **MIX**.  The TLE `tile_copy(A, a_l1)` for
+  GM->L1 is lowered as `load_gm_to_ubuf_2d_half` (vector) followed by
+  `copy_ubuf_to_cbuf_1d/3d_half` and `transpose_3d_without_last_axis_half`
+  (vector), because the copy stages through UB to perform the ND->fractal
+  transform.  That vector work plus the Cube MMAD makes the kernel MIX.
+
+`SplitMixKernel` (the op-level splitter) is not part of the regbase
+`buildFinalHIVMPipelines` path used here; only the tool-level
+`splitMixModule`, which clones a whole MIX function into AIC and AIV.  The AIV
+clone therefore still contains the Cube `convert_layout`/`mmadL1`, and the
+BiShengSIMD pipeline fails to legalize it.
+
+Implication for the design: the doc's L0C -> UB Fixpipe flow is inherently a
+MIX kernel (Cube MMAD + vector UB->GM store), so it needs working op-level
+MixCV splitting.  The quickest first milestone is instead the vendor-style
+AIC-only flow: direct cube-side ND->NZ copy (GM->L1) plus L0C -> GM Fixpipe
+(`..._4d_to_2d_gm`, which exists in the payload).  That removes the vector
+staging copies and the MIX requirement, and should make the explicit
+MMAD+Fixpipe path run end to end.
