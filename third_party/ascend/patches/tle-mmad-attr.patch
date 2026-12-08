@@ -1,0 +1,33 @@
+diff --git a/third_party/ascend/lib/CommonIRToHIVM/TensorViewToHIVM.cpp b/third_party/ascend/lib/CommonIRToHIVM/TensorViewToHIVM.cpp
+index 737bb1e..74beb76 100644
+--- a/third_party/ascend/lib/CommonIRToHIVM/TensorViewToHIVM.cpp
++++ b/third_party/ascend/lib/CommonIRToHIVM/TensorViewToHIVM.cpp
+@@ -689,22 +689,14 @@ struct TileCubeLaunchToHIVM : OpRewritePattern<tile::CubeLaunchOp> {
+     Value realK = rewriter.create<arith::ConstantIndexOp>(loc, K);
+     Value realN = rewriter.create<arith::ConstantIndexOp>(loc, N);
+     auto unit = rewriter.getUnitAttr();
+-    auto toTensor = [&](Value mem, bool writable) -> Value {
+-      auto memTy = cast<MemRefType>(mem.getType());
+-      auto tTy = RankedTensorType::get(memTy.getShape(),
+-                                       memTy.getElementType());
+-      return rewriter.create<bufferization::ToTensorOp>(loc, tTy, mem,
+-                                                        /*restrict=*/true,
+-                                                        writable);
+-    };
+-    Value aTensor = toTensor(a, /*writable=*/false);
+-    Value bTensor = toTensor(b, /*writable=*/false);
+-    rewriter.create<hivm::MmadL1Op>(
+-        loc, TypeRange{}, aTensor, bTensor, init, realM, realK, realN, acc,
+-        Value{},
++    auto mmad = rewriter.create<hivm::MmadL1Op>(
++        loc, TypeRange{}, a, b, init, realM, realK, realN, acc, Value{},
+         op.getTransposeA().has_value() ? unit : UnitAttr{},
+         op.getTransposeB().has_value() ? unit : UnitAttr{},
+-        UnitAttr{}, UnitAttr{});
++        /*enable_HF32=*/UnitAttr{}, /*enable_I4=*/UnitAttr{});
++    // hivm-flatten-ops collapses the L1/L0C buffers to rank 1 before
++    // NormalizeMatmul. M/K/N are already known here, so mark them as set.
++    mmad->setAttr("already_set_real_mkn", rewriter.getUnitAttr());
+     rewriter.eraseOp(op);
+     return success();
+   }

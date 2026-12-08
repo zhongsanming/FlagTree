@@ -115,3 +115,27 @@ pinned AscendNPU-IR (efb714158) via TRITON_BUILD_NPUIR=ON, then:
 
 Current status: custom NPUIR build started in the background; FlagTree
 TRITON_BUILD_NPUIR is now overridable from the environment.
+
+
+## Custom BiShengIR result (2026-12-08)
+
+TRITON_BUILD_NPUIR=ON built AscendNPU-IR efb714158 and staged the payload
+into triton/backends/ascend/bishengir. The runtime now uses the custom
+bishengir-opt/bishengir-compile.
+
+Patches applied to the vendored tree:
+
+- ping_pong_signal operand group (CANN 9.3.0 schema)
+- hivm/hfusion flatten skips and hfusion-decompose skip for explicit MMAD
+- null-layout guards in InferHIVMDataLayout
+- non-tensor MMAD skip in InsertConvertLayout
+
+Remaining blocker: the explicit pre-flatten Fixpipe/copy chain is not
+flattened consistently by the final bufferization pipeline
+(hivm.hir.copy src/dst dimensions differ; Fixpipe src rank 1 vs dst rank 2).
+The vendor pipeline expects the canonical post-flatten form created by
+convert-hfusion-to-hivm.
+
+Recommendation: keep the explicit lowering behind a flag and use the vendor
+tensor/linalg path for the runnable example, or continue patching the final
+pipeline (higher risk).

@@ -1,0 +1,171 @@
+diff --git a/bishengir/include/bishengir/Dialect/HIVM/IR/HIVMMacroOps.td b/bishengir/include/bishengir/Dialect/HIVM/IR/HIVMMacroOps.td
+index 744af9916..89cfbd594 100644
+--- a/bishengir/include/bishengir/Dialect/HIVM/IR/HIVMMacroOps.td
++++ b/bishengir/include/bishengir/Dialect/HIVM/IR/HIVMMacroOps.td
+@@ -137,6 +137,16 @@ class HIVM_LocalMmadLikeOperandDags {
+       Matrix B is transposed before load
+     }]>:$b_transpose
+   );
++
++  dag mmadPingPongSignal = (ins
++    Arg<Optional<MemRefRankOf<[I32], [0]>>, [{
++      Function-scoped stack scalar (memref<i32>, one uint32) holding the
++      L0 ping-pong id shared by every MMAD in this function. Read and
++      flipped by the MMAD template. When absent, lowering passes a descriptor
++      with a null data pointer. The template assumes ping (0), disables double
++      buffering, and uses the full L0 buffer.
++    }]>:$ping_pong_signal
++  );
+ }
+ 
+ def HIVM_LocalMmadLikeOperands : HIVM_LocalMmadLikeOperandDags;
+@@ -154,6 +164,7 @@ class HIVM_L1MmadOp<string mnemonic, list<Trait> traits = []> :
+   let arguments = !con(
+     HIVM_LocalMmadLikeOperands.mmadCommonAB,
+     HIVM_LocalMmadLikeOperands.localMmadLikeArgs,
++    HIVM_LocalMmadLikeOperands.mmadPingPongSignal,
+     HIVM_LocalMmadLikeOperands.mmadCommonCL1,
+     HIVM_LocalMmadLikeOperands.localMmadLikeSyncArgs,
+     HIVM_LocalMmadLikeOperands.mmadCommonUnitFlagCond,
+@@ -207,6 +218,7 @@ class HIVM_L1MmadOp<string mnemonic, list<Trait> traits = []> :
+     `,` type($real_n)
+     (`,` type($per_channel_bias)^)? `)`
+     `outs` `(` $c `:` type($c) `)`
++    (`ping_pong_signal` `(` $ping_pong_signal^ `:` type($ping_pong_signal) `)`)?
+     (`sync_related_args` `(` $sync_related_args^ `:` type($sync_related_args) `)`)?
+     (`unit_flag_mode` `(` $unit_flag_mode^ `)` )?
+     (`unit_flag_cond` `(` $unit_flag_cond^ `)` )?
+diff --git a/bishengir/include/bishengir/Dialect/HIVM/Transforms/InferHIVMDataLayout.h b/bishengir/include/bishengir/Dialect/HIVM/Transforms/InferHIVMDataLayout.h
+index 8482046e2..1d51a64d1 100644
+--- a/bishengir/include/bishengir/Dialect/HIVM/Transforms/InferHIVMDataLayout.h
++++ b/bishengir/include/bishengir/Dialect/HIVM/Transforms/InferHIVMDataLayout.h
+@@ -54,6 +54,9 @@ public:
+     }
+ 
+     bool noLayoutConflict() const { // TODO: Might wanna check the fractal sizes?
++      // TLE: values that never received layout information are left as-is.
++      if (!currentLayout || !targetLayout)
++        return true;
+       return currentLayout.getDataLayout() == targetLayout.getDataLayout(); }
+ 
+     DataLayoutAttr currentLayout;
+diff --git a/bishengir/lib/Dialect/HFusion/Transforms/Decompose.cpp b/bishengir/lib/Dialect/HFusion/Transforms/Decompose.cpp
+index c78f30f94..bbef2589d 100644
+--- a/bishengir/lib/Dialect/HFusion/Transforms/Decompose.cpp
++++ b/bishengir/lib/Dialect/HFusion/Transforms/Decompose.cpp
+@@ -87,6 +87,14 @@ struct DecomposePass : public impl::DecomposeBase<DecomposePass> {
+ 
+ void DecomposePass::runOnOperation() {
+   auto funcOp = getOperation();
++  // TLE: explicit tile.cube_launch MMADs are already decomposed.
++  bool hasExplicitMmad = false;
++  funcOp.walk([&](Operation *op) {
++    if (op->getName().getStringRef() == "hivm.hir.mmadL1")
++      hasExplicitMmad = true;
++  });
++  if (hasExplicitMmad)
++    return;
+   auto *ctx = &getContext();
+   RewritePatternSet patterns(ctx);
+   patterns.add<HFusionDecomposePattern>(ctx, hfusionDecomposePhase);
+diff --git a/bishengir/lib/Dialect/HFusion/Transforms/FlattenOps.cpp b/bishengir/lib/Dialect/HFusion/Transforms/FlattenOps.cpp
+index 4ee6c4a4e..b816b5439 100644
+--- a/bishengir/lib/Dialect/HFusion/Transforms/FlattenOps.cpp
++++ b/bishengir/lib/Dialect/HFusion/Transforms/FlattenOps.cpp
+@@ -100,6 +100,13 @@ void hfusion::populateFlattenOpsPattern(RewritePatternSet &patterns) {
+ 
+ void FlattenOpsPass::runOnOperation() {
+   auto funcOp = getOperation();
++  bool hasExplicitMmad = false;
++  funcOp.walk([&](Operation *op) {
++    if (op->getName().getStringRef() == "hivm.hir.mmadL1")
++      hasExplicitMmad = true;
++  });
++  if (hasExplicitMmad)
++    return;
+   if (!util::shouldApplyFlattenOpsPass(funcOp))
+     return;
+ 
+diff --git a/bishengir/lib/Dialect/HIVM/IR/HIVMMacroOps.cpp b/bishengir/lib/Dialect/HIVM/IR/HIVMMacroOps.cpp
+index 18a9480f4..3f7ba39dd 100644
+--- a/bishengir/lib/Dialect/HIVM/IR/HIVMMacroOps.cpp
++++ b/bishengir/lib/Dialect/HIVM/IR/HIVMMacroOps.cpp
+@@ -584,10 +584,10 @@ void MmadL1Op::build(OpBuilder &odsBuilder, OperationState &odsState,
+                      UnitAttr a_transpose, UnitAttr b_transpose,
+                      UnitAttr enable_HF32, UnitAttr enable_i4) {
+   build(odsBuilder, odsState, result_tensors, a, b, init_condition, real_m,
+-        real_k, real_n, c, /*sync_related_args*/ ValueRange{},
+-        /*unit_flag_cond*/ ValueRange{}, per_channel_bias, a_transpose,
+-        b_transpose, enable_HF32, enable_i4, /*unit_flag_mode*/ ArrayAttr{},
+-        /*unit_flag_group_id*/ IntegerAttr{});
++        real_k, real_n, /*ping_pong_signal*/ Value{}, c,
++        /*sync_related_args*/ ValueRange{}, /*unit_flag_cond*/ ValueRange{},
++        per_channel_bias, a_transpose, b_transpose, enable_HF32, enable_i4,
++        /*unit_flag_mode*/ ArrayAttr{}, /*unit_flag_group_id*/ IntegerAttr{});
+ }
+ 
+ int MmadL1Op::getNumSyncRelatedArgs() { return 7; }
+@@ -1087,10 +1087,10 @@ void BatchMmadL1Op::build(OpBuilder &odsBuilder, OperationState &odsState,
+                           UnitAttr a_transpose, UnitAttr b_transpose,
+                           UnitAttr enable_HF32, UnitAttr enable_i4) {
+   build(odsBuilder, odsState, result_tensors, a, b, init_condition, real_m,
+-        real_k, real_n, c, /*sync_related_args*/ ValueRange{},
+-        /*unit_flag_cond*/ ValueRange{}, per_channel_bias, a_transpose,
+-        b_transpose, enable_HF32, enable_i4, /*unit_flag_mode*/ ArrayAttr{},
+-        /*unit_flag_group_id*/ IntegerAttr{});
++        real_k, real_n, /*ping_pong_signal*/ Value{}, c,
++        /*sync_related_args*/ ValueRange{}, /*unit_flag_cond*/ ValueRange{},
++        per_channel_bias, a_transpose, b_transpose, enable_HF32, enable_i4,
++        /*unit_flag_mode*/ ArrayAttr{}, /*unit_flag_group_id*/ IntegerAttr{});
+ }
+ 
+ int BatchMmadL1Op::getNumSyncRelatedArgs() { return 7; }
+diff --git a/bishengir/lib/Dialect/HIVM/Transforms/ConvertLayout/InsertConvertLayout.cpp b/bishengir/lib/Dialect/HIVM/Transforms/ConvertLayout/InsertConvertLayout.cpp
+index b5e2c6694..7f19dba87 100644
+--- a/bishengir/lib/Dialect/HIVM/Transforms/ConvertLayout/InsertConvertLayout.cpp
++++ b/bishengir/lib/Dialect/HIVM/Transforms/ConvertLayout/InsertConvertLayout.cpp
+@@ -343,6 +343,11 @@ struct InsertConvertLayoutAroundMmadL1 : public OpRewritePattern<MmadL1Op> {
+ 
+   LogicalResult matchAndRewrite(MmadL1Op op,
+                                 PatternRewriter &rewriter) const override {
++    // TLE: explicit tile.cube_launch MMADs use ND memref operands.
++    if (!isa<RankedTensorType>(op.getA().getType()) ||
++        !isa<RankedTensorType>(op.getB().getType()) ||
++        !isa<RankedTensorType>(op.getC().getType()))
++      return rewriter.notifyMatchFailure(op, "TLE: non-tensor MMAD operands");
+     // Cast to interface to get layout info
+     auto opWithLayout = dyn_cast<OpWithLayoutInterface>(op.getOperation());
+     if (!opWithLayout) {
+diff --git a/bishengir/lib/Dialect/HIVM/Transforms/FlattenOps.cpp b/bishengir/lib/Dialect/HIVM/Transforms/FlattenOps.cpp
+index ea97d35a4..cc445a86c 100644
+--- a/bishengir/lib/Dialect/HIVM/Transforms/FlattenOps.cpp
++++ b/bishengir/lib/Dialect/HIVM/Transforms/FlattenOps.cpp
+@@ -122,6 +122,14 @@ void FlattenOpsPass::runOnOperation() {
+   auto funcOp = getOperation();
+   if (hacc::utils::isHost(funcOp))
+     return;
++  // TLE: keep the explicit tile.cube_launch path rank-preserving.
++  bool hasExplicitMmad = false;
++  funcOp.walk([&](Operation *op) {
++    if (op->getName().getStringRef() == "hivm.hir.mmadL1")
++      hasExplicitMmad = true;
++  });
++  if (hasExplicitMmad)
++    return;
+ 
+   RewritePatternSet patterns(&getContext());
+   patterns.add<FlattenOpsRewritePattern>(patterns.getContext());
+diff --git a/bishengir/lib/Dialect/HIVM/Transforms/InferHIVMDataLayout.cpp b/bishengir/lib/Dialect/HIVM/Transforms/InferHIVMDataLayout.cpp
+index b47f23ff8..95d68a111 100644
+--- a/bishengir/lib/Dialect/HIVM/Transforms/InferHIVMDataLayout.cpp
++++ b/bishengir/lib/Dialect/HIVM/Transforms/InferHIVMDataLayout.cpp
+@@ -308,6 +308,9 @@ Value DataLayoutInferAndPropagateHelper::getValueAs(Value value,
+     return value;
+   }
+   LayoutInfo info = layoutIt->second;
++  // TLE: values without inferred layout information are left untouched.
++  if (!info.currentLayout || !info.targetLayout)
++    return value;
+   // If current value's layout is already the requested layout, return.
+   // TODO: might wanna check the fractal sizes(?)
+   if (info.currentLayout.getDataLayout() == layout.getDataLayout()) {
