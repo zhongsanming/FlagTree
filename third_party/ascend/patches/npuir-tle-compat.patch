@@ -86,6 +86,60 @@ index 4ee6c4a4e..b816b5439 100644
    if (!util::shouldApplyFlattenOpsPass(funcOp))
      return;
  
+diff --git a/bishengir/lib/Dialect/HIVM/IR/HIVMDMAOps.cpp b/bishengir/lib/Dialect/HIVM/IR/HIVMDMAOps.cpp
+index d39a1c3aa..b2bf4c838 100644
+--- a/bishengir/lib/Dialect/HIVM/IR/HIVMDMAOps.cpp
++++ b/bishengir/lib/Dialect/HIVM/IR/HIVMDMAOps.cpp
+@@ -242,8 +242,11 @@ static LogicalResult verifyPadMode(LoadOp op) {
+   if (!padModeAttr || padModeAttr->getPadmode() == PadMode::PadNull) {
+     // if not set padmode, means dst/src shape is the same
+     if (failed(verifyCompatibleShape(srcShape, dstShape))) {
+-      return op.emitOpError(
+-          "if pad_mode is not set, src and dst shape should be the same!");
++      // TLE: allow flat-vs-ND forms with matching element counts.
++      if (!srcOperType.hasStaticShape() || !dstOperType.hasStaticShape() ||
++          srcOperType.getNumElements() != dstOperType.getNumElements())
++        return op.emitOpError(
++            "if pad_mode is not set, src and dst shape should be the same!");
+     }
+ 
+     if (op.getPadValue()) {
+@@ -309,7 +312,10 @@ LogicalResult LoadOp::verify() {
+   }
+ 
+   if (srcOperType.getRank() != dstOperType.getRank()) {
+-    return emitOpError("src and dst should have the same dimensions!");
++    // TLE: allow flat-vs-ND forms with matching element counts.
++    if (!srcOperType.hasStaticShape() || !dstOperType.hasStaticShape() ||
++        srcOperType.getNumElements() != dstOperType.getNumElements())
++      return emitOpError("src and dst should have the same dimensions!");
+   }
+ 
+   if (failed(verifyPadMode(*this)))
+@@ -412,7 +418,10 @@ LogicalResult StoreOp::verify() {
+   if (srcOperType.getRank() != dstOperType.getRank() ||
+       failed(verifyCompatibleShape(srcOperType.getShape(),
+                                    dstOperType.getShape()))) {
+-    return emitOpError("src and dst should have the same dimensions!");
++    // TLE: allow flat-vs-ND forms with matching element counts.
++    if (!srcOperType.hasStaticShape() || !dstOperType.hasStaticShape() ||
++        srcOperType.getNumElements() != dstOperType.getNumElements())
++      return emitOpError("src and dst should have the same dimensions!");
+   }
+ 
+   // check mem space in case of memref
+@@ -591,7 +600,10 @@ LogicalResult CopyOp::verify() {
+   auto srcShape = srcOperType.getShape();
+   auto dstShape = dstOperType.getShape();
+   if (srcOperType.getRank() != dstOperType.getRank()) {
+-    return emitOpError("src and dst should have the same dimensions!");
++    // TLE: allow flat-vs-ND forms with matching element counts.
++    if (!srcOperType.hasStaticShape() || !dstOperType.hasStaticShape() ||
++        srcOperType.getNumElements() != dstOperType.getNumElements())
++      return emitOpError("src and dst should have the same dimensions!");
+   }
+ 
+   // if not set padmode, means dst/src shape is the same
 diff --git a/bishengir/lib/Dialect/HIVM/IR/HIVMMacroOps.cpp b/bishengir/lib/Dialect/HIVM/IR/HIVMMacroOps.cpp
 index 18a9480f4..3f7ba39dd 100644
 --- a/bishengir/lib/Dialect/HIVM/IR/HIVMMacroOps.cpp
