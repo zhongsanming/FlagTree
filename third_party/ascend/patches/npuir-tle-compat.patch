@@ -264,10 +264,28 @@ index d64279114..e493391f0 100644
    if (getPerChannelBias()) {
      auto biasLayoutAttr = getOperandBiasLayout();
 diff --git a/bishengir/lib/Dialect/HIVM/Transforms/AlignBuffer/EnableStrideAlign.cpp b/bishengir/lib/Dialect/HIVM/Transforms/AlignBuffer/EnableStrideAlign.cpp
-index 50c0c7940..c9b4d4f58 100644
+index 50c0c7940..a9522cda6 100644
 --- a/bishengir/lib/Dialect/HIVM/Transforms/AlignBuffer/EnableStrideAlign.cpp
 +++ b/bishengir/lib/Dialect/HIVM/Transforms/AlignBuffer/EnableStrideAlign.cpp
-@@ -747,6 +747,14 @@ void EnableStrideAlignPass::runOnOperation() {
+@@ -736,7 +736,17 @@ static void AddStrideAlignInfoForAiv(ModuleOp moduleOp, OpBuilder builder) {
+ }
+ 
+ void EnableStrideAlignPass::runOnOperation() {
++  // TLE: alignment hints are not required for the explicit MMAD prototype.
++  return;
+   auto mod = getOperation();
++  // TLE: skip alignment for explicit tile.cube_launch kernels.
++  bool hasExplicitMmad = false;
++  mod.walk([&](Operation *op) {
++    if (op->getName().getStringRef() == "hivm.hir.mmadL1")
++      hasExplicitMmad = true;
++  });
++  if (hasExplicitMmad)
++    return;
+   archIsRegbased = hacc::utils::isRegBasedArch(mod);
+   bool archIs950 = hacc::utils::isAscend950(mod);
+   bool isMarkStrideForAiv = false;
+@@ -747,6 +757,14 @@ void EnableStrideAlignPass::runOnOperation() {
    mod->walk([&](func::FuncOp funcOp) {
      if (failedPass || hacc::utils::isHost(funcOp))
        return WalkResult::advance();
@@ -283,25 +301,33 @@ index 50c0c7940..c9b4d4f58 100644
      if (!isMarkStrideForAiv) {
        funcOp->walk([&](hivm::FixpipeOp op) {
 diff --git a/bishengir/lib/Dialect/HIVM/Transforms/AlignBuffer/MarkStrideAlign.cpp b/bishengir/lib/Dialect/HIVM/Transforms/AlignBuffer/MarkStrideAlign.cpp
-index f492bbb6c..6d425ea3b 100644
+index f492bbb6c..e7203be45 100644
 --- a/bishengir/lib/Dialect/HIVM/Transforms/AlignBuffer/MarkStrideAlign.cpp
 +++ b/bishengir/lib/Dialect/HIVM/Transforms/AlignBuffer/MarkStrideAlign.cpp
-@@ -845,6 +845,14 @@ void MarkStrideAlignPass::runOnOperation() {
+@@ -841,10 +841,22 @@ static bool noNeedAlign(Operation *op) {
+ }
+ 
+ void MarkStrideAlignPass::runOnOperation() {
++  // TLE: alignment hints are not required for the explicit MMAD prototype.
++  return;
+   OpBuilder builder(&getContext());
    auto funcOp = getOperation();
    if (hacc::utils::isHost(funcOp))
      return;
 +  // TLE: skip stride-align analysis for explicit tile.cube_launch kernels.
-+  bool hasExplicitMmad = false;
-+  funcOp.walk([&](Operation *op) {
-+    if (op->getName().getStringRef() == "hivm.hir.mmadL1")
-+      hasExplicitMmad = true;
-+  });
-+  if (hasExplicitMmad)
-+    return;
++  if (auto module = funcOp->getParentOfType<ModuleOp>()) {
++    bool hasExplicitMmad = false;
++    module.walk([&](Operation *op) {
++      if (op->getName().getStringRef() == "hivm.hir.mmadL1")
++        hasExplicitMmad = true;
++    });
++    if (hasExplicitMmad)
++      return;
++  }
  
    auto moduleOp = funcOp->getParentOfType<ModuleOp>();
    bool archIsRegbased = hacc::utils::isRegBasedArch(moduleOp);
-@@ -855,6 +863,15 @@ void MarkStrideAlignPass::runOnOperation() {
+@@ -855,6 +867,15 @@ void MarkStrideAlignPass::runOnOperation() {
      if (!isa<HIVMStructuredOp>(op)) {
        return WalkResult::advance();
      }
@@ -317,7 +343,7 @@ index f492bbb6c..6d425ea3b 100644
      if (noNeedAlign(op)) {
        return WalkResult::advance();
      }
-@@ -868,6 +885,7 @@ void MarkStrideAlignPass::runOnOperation() {
+@@ -868,6 +889,7 @@ void MarkStrideAlignPass::runOnOperation() {
        return WalkResult::advance();
      }
  
@@ -325,6 +351,58 @@ index f492bbb6c..6d425ea3b 100644
      if (isa<CustomOp, CustomMacroOp>(op)) {
        ArrayAttr argAttrs =
            op->getAttrOfType<ArrayAttr>(CustomOp::kArgAttrsName);
+diff --git a/bishengir/lib/Dialect/HIVM/Transforms/ConvertLayout/InsertConvertLayout.cpp b/bishengir/lib/Dialect/HIVM/Transforms/ConvertLayout/InsertConvertLayout.cpp
+index b5e2c6694..07cc216c0 100644
+--- a/bishengir/lib/Dialect/HIVM/Transforms/ConvertLayout/InsertConvertLayout.cpp
++++ b/bishengir/lib/Dialect/HIVM/Transforms/ConvertLayout/InsertConvertLayout.cpp
+@@ -214,6 +214,14 @@ convertAndAssignOperand(PatternRewriter &rewriter, Location loc, Value input,
+     return success();
+   }
+ 
++  if (isa<MemRefType>(input.getType())) {
++    // TLE: layout conversion is tensor-based; view the memref as a tensor.
++    auto memTy = cast<MemRefType>(input.getType());
++    auto tTy = RankedTensorType::get(memTy.getShape(), memTy.getElementType());
++    input = rewriter.create<bufferization::ToTensorOp>(
++        loc, tTy, input, /*restrict=*/true, /*writable=*/true);
++  }
++
+   auto inputType = cast<ShapedType>(input.getType());
+   auto inputShape = llvm::map_to_vector(
+       inputType.getShape(), [&rewriter](auto val) -> OpFoldResult {
+@@ -429,10 +437,29 @@ struct InsertConvertLayoutAroundMmadL1 : public OpRewritePattern<MmadL1Op> {
+                                        dstLayoutB, op.getOperation())))
+       return rewriter.notifyMatchFailure(op, "failed to convert B matrix");
+ 
+-    if (failed(convertAndAssignOperand(rewriter, loc, cMatrix,
+-                                       newOp.getCMutable(), srcLayoutC,
+-                                       dstLayoutC, op.getOperation())))
++    bool isTleMmad = op->hasAttr("already_set_real_mkn");
++    if (isTleMmad || isa<MemRefType>(cMatrix.getType())) {
++      // TLE: the L0C accumulator is drained by Fixpipe; keep it as-is.
++      newOp.getCMutable().assign(cMatrix);
++    } else if (failed(convertAndAssignOperand(rewriter, loc, cMatrix,
++                                              newOp.getCMutable(), srcLayoutC,
++                                              dstLayoutC,
++                                              op.getOperation()))) {
+       return rewriter.notifyMatchFailure(op, "failed to convert C matrix");
++    }
++
++    if (isTleMmad) {
++      if (newOp->getNumResults() > 0)
++        newOp.getResult(0).setType(newOp.getC().getType());
++      rewriter.replaceOp(op, newOp->getResults());
++      return success();
++    }
++
++    if (newOp->getNumResults() == 0) {
++      // TLE: memref-form MMAD has no result tensor to retype.
++      rewriter.replaceOp(op, newOp->getResults());
++      return success();
++    }
+ 
+     // Update result type and convert back
+     newOp.getResult(0).setType(newOp.getC().getType());
 diff --git a/bishengir/lib/Dialect/HIVM/Transforms/FlattenOps.cpp b/bishengir/lib/Dialect/HIVM/Transforms/FlattenOps.cpp
 index ea97d35a4..cc445a86c 100644
 --- a/bishengir/lib/Dialect/HIVM/Transforms/FlattenOps.cpp

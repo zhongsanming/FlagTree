@@ -218,3 +218,20 @@ The vendor tensor baseline still passes (maxdiff 0.0078125 on this run).
 FlagTree-only next option: do not pre-create the Fixpipe; let the vendor
 insert-fixpipe consume the MMAD result (tensor path). Alternatively, keep the
 explicit Fixpipe and add the alias/metadata the memory planner needs.
+
+
+## Explicit path: fractal MMAD + Fixpipe; device template gap (2026-12-08)
+
+The explicit path now emits fractal A/B (vendor convert-layout) and a 4D
+fractal L0C view, producing mma_tile_half_to_float and
+fixpipe_nz2nd_float_to_half_4d_to_2d_ubuf. All IR passes succeed; the device
+compile fails with a non-zero exit and no diagnostic.
+
+Template inspection: meta_op.aic.c220.O2.bc contains
+fixpipe_nz2nd_float_to_half_4d_to_2d and mma_tile_half_to_float;
+meta_op.aiv.c220.O2.bc contains store_ubuf_to_gm_2d_half. The
+..._4d_to_2d_ubuf variant used by our call is absent. The working vendor
+baseline uses fixpipe_nz2nd_float_to_half_2d_to_2d_gm (L0C->GM) and compiles.
+
+Next: route the explicit fixpipe to GM, or build the UB fixpipe template
+variant.

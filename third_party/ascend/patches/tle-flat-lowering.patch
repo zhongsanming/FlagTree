@@ -134,10 +134,10 @@ index 199b25a..3487afb 100644
      rewriter.eraseOp(op);
      return success();
 diff --git a/third_party/ascend/lib/CommonIRToHIVM/TensorViewToHIVM.cpp b/third_party/ascend/lib/CommonIRToHIVM/TensorViewToHIVM.cpp
-index 737bb1e..0d53674 100644
+index 737bb1e..2307a6e 100644
 --- a/third_party/ascend/lib/CommonIRToHIVM/TensorViewToHIVM.cpp
 +++ b/third_party/ascend/lib/CommonIRToHIVM/TensorViewToHIVM.cpp
-@@ -689,22 +689,52 @@ struct TileCubeLaunchToHIVM : OpRewritePattern<tile::CubeLaunchOp> {
+@@ -689,22 +689,76 @@ struct TileCubeLaunchToHIVM : OpRewritePattern<tile::CubeLaunchOp> {
      Value realK = rewriter.create<arith::ConstantIndexOp>(loc, K);
      Value realN = rewriter.create<arith::ConstantIndexOp>(loc, N);
      auto unit = rewriter.getUnitAttr();
@@ -175,9 +175,33 @@ index 737bb1e..0d53674 100644
 -    rewriter.create<hivm::MmadL1Op>(
 -        loc, TypeRange{}, aTensor, bTensor, init, realM, realK, realN, acc,
 -        Value{},
++    auto toFractalCTensor = [&](Value mem, Type bufType) -> Value {
++      auto memTy = dyn_cast<MemRefType>(mem.getType());
++      auto bufTy = dyn_cast<tile::BufType>(bufType);
++      if (!memTy || !bufTy)
++        return mem;
++      auto shape = llvm::SmallVector<int64_t>(bufTy.getShape());
++      if (shape.size() != 2)
++        return mem;
++      constexpr int64_t blk = 16;
++      int64_t M = shape[0], N = shape[1];
++      if (M % blk || N % blk)
++        return mem;
++      llvm::SmallVector<int64_t> fshape{M / blk, N / blk, blk, blk};
++      llvm::SmallVector<int64_t> strides{(N / blk) * blk * blk, blk * blk, blk,
++                                        1};
++      auto viewTy = MemRefType::get(fshape, memTy.getElementType(),
++                                    MemRefLayoutAttrInterface{},
++                                    memTy.getMemorySpace());
++      Value view = rewriter.create<memref::ReinterpretCastOp>(
++          loc, viewTy, mem, 0, fshape, strides);
++      auto tTy = RankedTensorType::get(fshape, memTy.getElementType());
++      return rewriter.create<bufferization::ToTensorOp>(
++          loc, tTy, view, /*restrict=*/true, /*writable=*/true);
++    };
 +    Value aView = to2DTensor(a, op.getA().getType());
 +    Value bView = to2DTensor(b, op.getB().getType());
-+    Value cView = to2DTensor(acc, op.getAcc().getType());
++    Value cView = toFractalCTensor(acc, op.getAcc().getType());
 +    auto mmad = rewriter.create<hivm::MmadL1Op>(
 +        loc, TypeRange{cView.getType()}, aView, bView, init, realM, realK,
 +        realN, cView,
