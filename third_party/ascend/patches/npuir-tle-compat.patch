@@ -462,26 +462,6 @@ index b47f23ff8..c919bbb9b 100644
  
    auto tFuncCoreTypeAttr = funcOp->getAttrOfType<hivm::TFuncCoreTypeAttr>(
        hivm::TFuncCoreTypeAttr::name);
-diff --git a/bishengir/lib/Dialect/HIVM/Transforms/InsertLoadStoreForMixCV.cpp b/bishengir/lib/Dialect/HIVM/Transforms/InsertLoadStoreForMixCV.cpp
-index 3ab9589ed..7dc94c93b 100644
---- a/bishengir/lib/Dialect/HIVM/Transforms/InsertLoadStoreForMixCV.cpp
-+++ b/bishengir/lib/Dialect/HIVM/Transforms/InsertLoadStoreForMixCV.cpp
-@@ -1761,6 +1761,15 @@ void InsertLoadStoreForMixCVPass::runOnOperation() {
-   auto *ctx = &getContext();
-   auto funcOp = getOperation();
- 
-+  // TLE: skip for explicit tile.cube_launch MMADs.
-+  bool hasExplicitMmad = false;
-+  funcOp.walk([&](Operation *op) {
-+    if (op->getName().getStringRef() == "hivm.hir.mmadL1")
-+      hasExplicitMmad = true;
-+  });
-+  if (hasExplicitMmad)
-+    return;
-+
-   if (enableLegacy)
-     return runLegacyInsertLoadStoreForMixCV();
-   if (!hacc::utils::isDeviceEntry(funcOp))
 diff --git a/bishengir/lib/Dialect/HIVM/Transforms/regbase/PlanMemory.cpp b/bishengir/lib/Dialect/HIVM/Transforms/regbase/PlanMemory.cpp
 index 52326e8a4..65167fa42 100644
 --- a/bishengir/lib/Dialect/HIVM/Transforms/regbase/PlanMemory.cpp

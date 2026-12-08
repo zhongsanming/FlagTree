@@ -250,3 +250,13 @@ linking. A likely cause is that `InsertLoadStoreForMixCV` was skipped for the
 explicit MMAD, so the L0C->UB Fixpipe crosses the mix cube/vector boundary
 without the required transfer. Re-enabling that pass (or handling the mix-CV
 boundary) is the next debugging step.
+
+
+## Device translation blocker (2026-12-09)
+
+Re-enabling InsertLoadStoreForMixCV did not change the result: the explicit
+path reaches device codegen, then `translateDeviceKernelToLLVM` fails
+silently before the `.ll` is saved. The LLVM-dialect module is valid and
+contains the expected mma_tile/fixpipe calls, so the next step is to surface
+the translation diagnostic (e.g. run hivmc manually or add an emitError in
+translateDeviceKernelToLLVM).
