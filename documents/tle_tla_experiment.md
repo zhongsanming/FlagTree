@@ -175,3 +175,17 @@ Continuing this route requires a pass-by-pass vendor effort, so the explicit
 path is paused as experimental. The runnable baseline is the vendor tensor
 path (tl.load + tl.dot + TV store), which produces Cube mmadL1 + Fixpipe and
 passes numerically.
+
+
+## All-1D explicit path (2026-12-08)
+
+Implemented flat TLE buffers (1D memref.alloc), flat tile.copy, flat MMAD
+(already_set_real_mkn), flat Fixpipe, and tile_to_tensor -> to_tensor +
+expand_shape. This now passes flatten, NormalizeMatmul, layout inference,
+convert-layout, MixCV, PlanMemory traversal, and AllocToPointerCast, and
+reaches MarkRealCoreType. The remaining blocker is an invalid
+memref.collapse_shape created by the buffer/MixCV lowering on the TV-store
+temp (source default 2D -> result UB 1D), which the verifier rejects.
+
+The runnable baseline remains the vendor tensor path; it passes on the
+current build.

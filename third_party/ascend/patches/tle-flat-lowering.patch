@@ -1,0 +1,195 @@
+diff --git a/third_party/ascend/lib/CommonIRToHIVM/CommonIRToHIVM.cpp b/third_party/ascend/lib/CommonIRToHIVM/CommonIRToHIVM.cpp
+index 199b25a..3487afb 100644
+--- a/third_party/ascend/lib/CommonIRToHIVM/CommonIRToHIVM.cpp
++++ b/third_party/ascend/lib/CommonIRToHIVM/CommonIRToHIVM.cpp
+@@ -126,12 +126,14 @@ static hivm::AddressSpace mapMemSpaceToHIVM(tile::MemorySpace tileSpace) {
+ }
+ 
+ static MemRefType convertBufToMemRef(tile::BufType bufTy) {
+-  auto shape = bufTy.getShape();
++  int64_t numElements = 1;
++  for (auto dim : bufTy.getShape())
++    numElements *= dim;
+   auto elemTy = bufTy.getElementType();
+   auto space = bufTy.getMemorySpace();
+   auto *ctx = elemTy.getContext();
+   return MemRefType::get(
+-      llvm::SmallVector<int64_t>(shape), elemTy, MemRefLayoutAttrInterface{},
++      {numElements}, elemTy, MemRefLayoutAttrInterface{},
+       hivm::AddressSpaceAttr::get(ctx, mapMemSpaceToHIVM(space)));
+ }
+ 
+@@ -198,6 +200,8 @@ static bool isTensorOfPointer(Type ty) {
+   return rankedTy && isa<triton::PointerType>(rankedTy.getElementType());
+ }
+ 
++static Value flattenTileCopyOperand(Value mem, PatternRewriter &rewriter);
++
+ static void lowerScatteredLoad(tile::CopyOp op, Value ptr, Value buf,
+                                PatternRewriter &rewriter) {
+   Location loc = op.getLoc();
+@@ -210,8 +214,9 @@ static void lowerScatteredLoad(tile::CopyOp op, Value ptr, Value buf,
+   Value mem = rewriter.create<bufferization::ToBufferOp>(
+       loc, MemRefType::get(ty.getShape(), ty.getElementType()), loaded);
+ 
+-  rewriter.create<hivm::CopyOp>(loc, TypeRange{}, mem,
+-                                getAsMemRef(buf, rewriter));
++  rewriter.create<hivm::CopyOp>(
++      loc, TypeRange{}, flattenTileCopyOperand(mem, rewriter),
++      flattenTileCopyOperand(getAsMemRef(buf, rewriter), rewriter));
+   rewriter.eraseOp(op);
+ }
+ 
+@@ -323,30 +328,28 @@ struct TileToTensorEliminate : OpRewritePattern<tile::ToTensorOp> {
+ 
+   LogicalResult matchAndRewrite(tile::ToTensorOp op,
+                                 PatternRewriter &rewriter) const final {
+-    // The src is now memref (from Step 1).  The result type is tensor<>.
+-    // Bridge the gap with UnrealizedConversionCast: memref → tensor.
+     Value src = op.getOperand();
+-    auto resultTy = op.getResult().getType();
+-    if (op->getAttr("writable")) {
+-      // The caller (tle.dsa.to_tensor defaults to writable=True) expects an
+-      // in-place view: custom ops use such a tensor as a DPS out and write
+-      // the results back into the source buffer. Lower it to a writable
+-      // bufferization.to_tensor; a plain cast would make One-Shot
+-      // Bufferization copy the out into a fresh UB allocation that
+-      // hivm-plan-memory cannot plan, which ends up as a `call @malloc` in
+-      // the device code (AICore link failure) and a broken dataflow.
+-      rewriter.replaceOpWithNewOp<bufferization::ToTensorOp>(
+-          op, cast<RankedTensorType>(resultTy), src,
+-          /*restrict=*/true, /*writable=*/true);
++    auto resultTy = dyn_cast<RankedTensorType>(op.getResult().getType());
++    auto srcTy = dyn_cast<MemRefType>(src.getType());
++    if (!resultTy || !srcTy)
++      return failure();
++    bool writable = op->getAttr("writable") != nullptr;
++    auto flatTy = RankedTensorType::get({srcTy.getNumElements()},
++                                        srcTy.getElementType());
++    Value flat = rewriter.create<bufferization::ToTensorOp>(
++        op.getLoc(), flatTy, src, /*restrict=*/true, writable);
++    if (resultTy.getRank() <= 1) {
++      rewriter.replaceOp(op, flat);
+       return success();
+     }
+-    if (src.getType() != resultTy) {
+-      auto cast = rewriter.create<UnrealizedConversionCastOp>(op.getLoc(),
+-                                                              resultTy, src);
+-      rewriter.replaceOp(op, cast->getResult(0));
+-    } else {
+-      rewriter.replaceOp(op, src);
+-    }
++    if (resultTy.getNumElements() != flatTy.getNumElements())
++      return failure();
++    ReassociationIndices group;
++    for (int64_t i = 0; i < resultTy.getRank(); ++i)
++      group.push_back(i);
++    auto expand = rewriter.create<tensor::ExpandShapeOp>(
++        op.getLoc(), resultTy, flat, ArrayRef<ReassociationIndices>{group});
++    rewriter.replaceOp(op, expand.getResult());
+     return success();
+   }
+ };
+@@ -356,6 +359,33 @@ struct TileToTensorEliminate : OpRewritePattern<tile::ToTensorOp> {
+ //   - tile.* source  → hivm.copy (on-chip buffer DMA)
+ //   - !tt.ptr source → memref.copy (GM→local DMA; later passes lower it)
+ // =============================================================================
++static Value flattenTileCopyOperand(Value mem, PatternRewriter &rewriter) {
++  if (auto cast = mem.getDefiningOp<UnrealizedConversionCastOp>()) {
++    if (cast->getNumOperands() == 1) {
++      Value inner = cast.getOperand(0);
++      if (auto srcTy = dyn_cast<MemRefType>(inner.getType())) {
++        if (srcTy.getRank() == 1)
++          return inner;
++      } else {
++        Value converted = getAsMemRef(inner, rewriter);
++        if (auto srcTy = dyn_cast<MemRefType>(converted.getType()))
++          if (srcTy.getRank() == 1)
++            return converted;
++      }
++    }
++  }
++  auto ty = dyn_cast<MemRefType>(mem.getType());
++  if (!ty || ty.getRank() <= 1 || !ty.hasStaticShape())
++    return mem;
++  ReassociationIndices group;
++  for (int64_t i = 0; i < ty.getRank(); ++i)
++    group.push_back(i);
++  SmallVector<ReassociationIndices> reassoc{group};
++  auto flatTy = memref::CollapseShapeOp::computeCollapsedType(ty, reassoc);
++  return rewriter.create<memref::CollapseShapeOp>(mem.getLoc(), flatTy, mem,
++                                                  reassoc);
++}
++
+ struct TileCopyToHIVM : OpRewritePattern<tile::CopyOp> {
+   using OpRewritePattern<tile::CopyOp>::OpRewritePattern;
+ 
+@@ -379,6 +409,8 @@ struct TileCopyToHIVM : OpRewritePattern<tile::CopyOp> {
+       rewriter.replaceOpWithNewOp<memref::CopyOp>(op, srcMem, dstMem);
+       return success();
+     }
++    srcMem = flattenTileCopyOperand(srcMem, rewriter);
++    dstMem = flattenTileCopyOperand(dstMem, rewriter);
+     rewriter.create<hivm::CopyOp>(op.getLoc(), TypeRange{}, srcMem, dstMem);
+     rewriter.eraseOp(op);
+     return success();
+diff --git a/third_party/ascend/lib/CommonIRToHIVM/TensorViewToHIVM.cpp b/third_party/ascend/lib/CommonIRToHIVM/TensorViewToHIVM.cpp
+index 737bb1e..737084e 100644
+--- a/third_party/ascend/lib/CommonIRToHIVM/TensorViewToHIVM.cpp
++++ b/third_party/ascend/lib/CommonIRToHIVM/TensorViewToHIVM.cpp
+@@ -689,22 +689,42 @@ struct TileCubeLaunchToHIVM : OpRewritePattern<tile::CubeLaunchOp> {
+     Value realK = rewriter.create<arith::ConstantIndexOp>(loc, K);
+     Value realN = rewriter.create<arith::ConstantIndexOp>(loc, N);
+     auto unit = rewriter.getUnitAttr();
+-    auto toTensor = [&](Value mem, bool writable) -> Value {
+-      auto memTy = cast<MemRefType>(mem.getType());
+-      auto tTy = RankedTensorType::get(memTy.getShape(),
+-                                       memTy.getElementType());
+-      return rewriter.create<bufferization::ToTensorOp>(loc, tTy, mem,
+-                                                        /*restrict=*/true,
+-                                                        writable);
++    auto flatten = [&](Value mem) -> Value {
++  if (auto cast = mem.getDefiningOp<UnrealizedConversionCastOp>()) {
++    if (cast->getNumOperands() == 1) {
++      Value inner = cast.getOperand(0);
++      if (auto srcTy = dyn_cast<MemRefType>(inner.getType())) {
++        if (srcTy.getRank() == 1)
++          return inner;
++      } else {
++        Value converted = getAsMemRef(inner, rewriter);
++        if (auto srcTy = dyn_cast<MemRefType>(converted.getType()))
++          if (srcTy.getRank() == 1)
++            return converted;
++      }
++    }
++  }
++      auto ty = dyn_cast<MemRefType>(mem.getType());
++      if (!ty || ty.getRank() <= 1 || !ty.hasStaticShape())
++        return mem;
++      ReassociationIndices group;
++      for (int64_t i = 0; i < ty.getRank(); ++i)
++        group.push_back(i);
++      SmallVector<ReassociationIndices> reassoc{group};
++      auto flatTy = memref::CollapseShapeOp::computeCollapsedType(ty, reassoc);
++      return rewriter.create<memref::CollapseShapeOp>(loc, flatTy, mem,
++                                                      reassoc);
+     };
+-    Value aTensor = toTensor(a, /*writable=*/false);
+-    Value bTensor = toTensor(b, /*writable=*/false);
+-    rewriter.create<hivm::MmadL1Op>(
+-        loc, TypeRange{}, aTensor, bTensor, init, realM, realK, realN, acc,
+-        Value{},
++    Value aFlat = flatten(a);
++    Value bFlat = flatten(b);
++    Value cFlat = flatten(acc);
++    auto mmad = rewriter.create<hivm::MmadL1Op>(
++        loc, TypeRange{}, aFlat, bFlat, init, realM, realK, realN, cFlat,
++        /*per_channel_bias=*/Value{},
+         op.getTransposeA().has_value() ? unit : UnitAttr{},
+         op.getTransposeB().has_value() ? unit : UnitAttr{},
+-        UnitAttr{}, UnitAttr{});
++        /*enable_HF32=*/UnitAttr{}, /*enable_I4=*/UnitAttr{});
++    mmad->setAttr("already_set_real_mkn", rewriter.getUnitAttr());
+     rewriter.eraseOp(op);
+     return success();
+   }

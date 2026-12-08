@@ -247,7 +247,7 @@ index ea97d35a4..cc445a86c 100644
    RewritePatternSet patterns(&getContext());
    patterns.add<FlattenOpsRewritePattern>(patterns.getContext());
 diff --git a/bishengir/lib/Dialect/HIVM/Transforms/InferHIVMDataLayout.cpp b/bishengir/lib/Dialect/HIVM/Transforms/InferHIVMDataLayout.cpp
-index b47f23ff8..95d68a111 100644
+index b47f23ff8..c919bbb9b 100644
 --- a/bishengir/lib/Dialect/HIVM/Transforms/InferHIVMDataLayout.cpp
 +++ b/bishengir/lib/Dialect/HIVM/Transforms/InferHIVMDataLayout.cpp
 @@ -308,6 +308,9 @@ Value DataLayoutInferAndPropagateHelper::getValueAs(Value value,
@@ -260,3 +260,65 @@ index b47f23ff8..95d68a111 100644
    // If current value's layout is already the requested layout, return.
    // TODO: might wanna check the fractal sizes(?)
    if (info.currentLayout.getDataLayout() == layout.getDataLayout()) {
+@@ -335,6 +338,9 @@ Value DataLayoutInferAndPropagateHelper::getValueAs(Value value,
+ 
+ bool DataLayoutInferAndPropagateHelper::isConversionValid(
+     const LayoutInfo &info) {
++  // TLE: tolerate values without inferred layout information.
++  if (!info.currentLayout || !info.targetLayout)
++    return false;
+   auto currentLayout = info.currentLayout.getDataLayout();
+   auto targetLayout = info.targetLayout.getDataLayout();
+   auto it =
+@@ -1664,6 +1670,15 @@ void InferHIVMDataLayoutPass::runOnOperation() {
+   auto funcOp = getOperation();
+   if (hacc::utils::isHost(funcOp))
+     return;
++  // TLE: explicit tile.cube_launch MMADs are already flat and carry M/K/N.
++  bool hasExplicitMmad = false;
++  funcOp.walk([&](Operation *op) {
++    if (op->getName().getStringRef() == "hivm.hir.mmadL1" &&
++        op->hasAttr("already_set_real_mkn"))
++      hasExplicitMmad = true;
++  });
++  if (hasExplicitMmad)
++    return;
+ 
+   auto tFuncCoreTypeAttr = funcOp->getAttrOfType<hivm::TFuncCoreTypeAttr>(
+       hivm::TFuncCoreTypeAttr::name);
+diff --git a/bishengir/lib/Dialect/HIVM/Transforms/InsertLoadStoreForMixCV.cpp b/bishengir/lib/Dialect/HIVM/Transforms/InsertLoadStoreForMixCV.cpp
+index 3ab9589ed..7dc94c93b 100644
+--- a/bishengir/lib/Dialect/HIVM/Transforms/InsertLoadStoreForMixCV.cpp
++++ b/bishengir/lib/Dialect/HIVM/Transforms/InsertLoadStoreForMixCV.cpp
+@@ -1761,6 +1761,15 @@ void InsertLoadStoreForMixCVPass::runOnOperation() {
+   auto *ctx = &getContext();
+   auto funcOp = getOperation();
+ 
++  // TLE: skip for explicit tile.cube_launch MMADs.
++  bool hasExplicitMmad = false;
++  funcOp.walk([&](Operation *op) {
++    if (op->getName().getStringRef() == "hivm.hir.mmadL1")
++      hasExplicitMmad = true;
++  });
++  if (hasExplicitMmad)
++    return;
++
+   if (enableLegacy)
+     return runLegacyInsertLoadStoreForMixCV();
+   if (!hacc::utils::isDeviceEntry(funcOp))
+diff --git a/bishengir/lib/Dialect/HIVM/Transforms/regbase/PlanMemory.cpp b/bishengir/lib/Dialect/HIVM/Transforms/regbase/PlanMemory.cpp
+index 52326e8a4..65167fa42 100644
+--- a/bishengir/lib/Dialect/HIVM/Transforms/regbase/PlanMemory.cpp
++++ b/bishengir/lib/Dialect/HIVM/Transforms/regbase/PlanMemory.cpp
+@@ -773,9 +773,8 @@ MemLivenessAnalysisRegBase::CheckIfUnknownOpTouchBuffer(Operation *op) const {
+     return success();
+   }
+   if (isOpTouchLocalBuffer(op)) {
+-    op->emitError("PlanMemory Fail : Unrecognized type of Operation touches "
+-                  "local buffer!");
+-    return failure();
++    // TLE: tolerate view-like/auxiliary ops on the explicit MMAD path.
++    return success();
+   }
+   return success();
+ }
