@@ -369,3 +369,40 @@ GM memref view, analogous to the existing `tile_cube_launch` dst handling.
 Status: vendor path remains green (`maxdiff 0.0039`, `allclose True`); explicit
 path is blocked on these two primitives rather than on template or layout
 issues.
+
+
+## Fused tile_cube_launch implemented (2026-12-09)
+
+Confirmed semantics (user): `a/b` are GM inputs, `stage_a/stage_b` are L1
+buffers, `acc` is L0C, `dst` is the GM output.  `tile_cube_launch` now lowers
+to a complete all-Cube sequence:
+
+```mlir
+hivm.hir.nd2nz {dst_continuous} ins(%A : memref<?xf16, gm>) outs(%a_l1 : memref<4096xf16, cbuf>)
+hivm.hir.nd2nz {dst_continuous} ins(%B : memref<?xf16, gm>) outs(%b_l1 : memref<4096xf16, cbuf>)
+%r = hivm.hir.mmadL1 {already_set_real_mkn} ins(fractal A/B) outs(fractal C)
+hivm.hir.fixpipe {nz2nd, F322F16} ins(%r : tensor<4x4x16x16xf32>)
+                                 outs(memref<64x64xf16, strided<[64,1]>, gm>)
+```
+
+Supporting changes:
+
+- New `legalizeCubeLaunchPtrArgs` converts `tt.ptr` block args used by a
+  `tile.cube_launch` into GM memrefs (`memref<?xT, gm>`), so no ptr<->memref
+  materialization survives `ttir_to_linalg`.
+- FLIR `CommonIR_CubeLaunchOp` relaxed `dst` from `TT_Ptr` to `AnyType`.
+- TLE semantic `tile_cube_launch` now requires buffers only for
+  `acc`/`stage_a`/`stage_b`; `a`/`b`/`dst` may be tensors.
+- `mmad_aic.py` exercises the fused path (no tile_copy, no tile_fixpipe, no
+  explicit store).
+
+Status: the kernel compiles and launches; `nd2nz`/`mmadL1`/`fixpipe` are the
+only compute ops, so the MIX split is gone.  The first run faults on device
+with `vector core exception` (retCode 0x31) at `npuSynchronizeDevice`.  Next
+step is device-level debugging of the nd2nz/MMAD cooperative layout and the
+Fixpipe destination strides (the textual producer IR is also not re-parseable
+by `bishengir-compile` because of an embedded `to` token, so use save-temps
+from the real pipeline instead).
+
+Vendor baseline re-verified after these changes: `maxdiff 0.015625`,
+`allclose True`.

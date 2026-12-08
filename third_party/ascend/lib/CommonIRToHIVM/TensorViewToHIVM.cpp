@@ -662,6 +662,42 @@ static void legalizeTvPtrSignature(triton::FuncOp func) {
   }
 }
 
+// The fused tile.cube_launch takes GM pointers for a/b/dst.  Their device
+// signatures must become memrefs so the TLE/HIVM lowering can use them
+// directly; otherwise a ptr<->memref materialization survives ttir_to_linalg.
+static void legalizeCubeLaunchPtrArgs(triton::FuncOp func) {
+  if (func.empty())
+    return;
+  Block &entry = func.front();
+  llvm::SmallDenseSet<unsigned> argIndices;
+  func.walk([&](tile::CubeLaunchOp op) {
+    for (Value v : {op.getA(), op.getB(), op.getDst()}) {
+      auto ba = dyn_cast<BlockArgument>(v);
+      if (ba && ba.getOwner() == &entry &&
+          isa<triton::PointerType>(ba.getType()))
+        argIndices.insert(ba.getArgNumber());
+    }
+  });
+  if (argIndices.empty())
+    return;
+
+  auto funcType = func.getFunctionType();
+  SmallVector<Type> newInputs(funcType.getInputs());
+  auto *ctx = func.getContext();
+  auto gmSpace =
+      hivm::AddressSpaceAttr::get(ctx, hivm::AddressSpace::GM);
+  for (unsigned idx : argIndices) {
+    auto ptrTy = cast<triton::PointerType>(newInputs[idx]);
+    newInputs[idx] = MemRefType::get(
+        {ShapedType::kDynamic}, ptrTy.getPointeeType(),
+        MemRefLayoutAttrInterface{}, gmSpace);
+  }
+  func.setFunctionType(
+      FunctionType::get(ctx, newInputs, funcType.getResults()));
+  for (unsigned idx : argIndices)
+    entry.getArgument(idx).setType(newInputs[idx]);
+}
+
 namespace {
 struct TileCubeLaunchToHIVM : OpRewritePattern<tile::CubeLaunchOp> {
   using OpRewritePattern<tile::CubeLaunchOp>::OpRewritePattern;
@@ -669,92 +705,89 @@ struct TileCubeLaunchToHIVM : OpRewritePattern<tile::CubeLaunchOp> {
   LogicalResult matchAndRewrite(tile::CubeLaunchOp op,
                                 PatternRewriter &rewriter) const override {
     Location loc = op.getLoc();
+    auto *ctx = rewriter.getContext();
+
+    auto stageATy = dyn_cast<tile::BufType>(op.getStageA().getType());
+    auto stageBTy = dyn_cast<tile::BufType>(op.getStageB().getType());
+    auto accTy = dyn_cast<tile::BufType>(op.getAcc().getType());
+    if (!stageATy || !stageBTy || !accTy)
+      return rewriter.notifyMatchFailure(
+          op, "MMAD expects tile.buf L1/L0C staging buffers");
+    auto sA = stageATy.getShape();
+    auto sB = stageBTy.getShape();
+    auto sC = accTy.getShape();
+    if (sA.size() != 2 || sB.size() != 2 || sC.size() != 2)
+      return rewriter.notifyMatchFailure(op, "MMAD expects rank-2 tiles");
+
+    int64_t M = sA[0], K = sA[1], N = sB[1];
+    Type elemA = stageATy.getElementType();
+    Type elemC = accTy.getElementType();
+
+    // GM operands.  The fused semantics are: a/b are the GM inputs, stage_a/b
+    // are the L1 destinations, and dst is the GM output of the Fixpipe.
     Value a = getAsMemRef(op.getA(), rewriter);
     Value b = getAsMemRef(op.getB(), rewriter);
+    Value dst = getAsMemRef(op.getDst(), rewriter);
+    Value stageA = getAsMemRef(op.getStageA(), rewriter);
+    Value stageB = getAsMemRef(op.getStageB(), rewriter);
     Value acc = getAsMemRef(op.getAcc(), rewriter);
-    auto aTy = dyn_cast<MemRefType>(a.getType());
-    auto bTy = dyn_cast<MemRefType>(b.getType());
-    auto cTy = dyn_cast<MemRefType>(acc.getType());
-    if (!aTy || !bTy || !cTy || aTy.getRank() != 2 || bTy.getRank() != 2 ||
-        cTy.getRank() != 2)
-      return rewriter.notifyMatchFailure(op, "MMAD expects rank-2 L1/L0C buffers");
 
-    int64_t M = aTy.getShape()[0];
-    int64_t K = aTy.getShape()[1];
-    int64_t N = bTy.getShape()[1];
-    auto indexTy = rewriter.getIndexType();
+    auto flat = [&](Value mem) -> Value {
+      auto mt = dyn_cast<MemRefType>(mem.getType());
+      if (!mt || mt.getRank() == 1)
+        return mem;
+      auto flatTy = MemRefType::get({mt.getNumElements()}, mt.getElementType(),
+                                    MemRefLayoutAttrInterface{},
+                                    mt.getMemorySpace());
+      return rewriter.create<memref::ReinterpretCastOp>(
+          loc, flatTy, mem, 0, ArrayRef<int64_t>{mt.getNumElements()},
+          ArrayRef<int64_t>{1});
+    };
+
+    // Fractal (NZ) view over a flat native buffer.  The MMAD template consumes
+    // rank-4 L1/L0C memrefs; nd2nz writes the same buffer in NZ order.
+    auto fractalView = [&](Value flatMem, int64_t rows, int64_t cols,
+                           bool writable) -> Value {
+      constexpr int64_t blk = 16;
+      if (rows % blk || cols % blk)
+        return Value();
+      auto mt = cast<MemRefType>(flatMem.getType());
+      SmallVector<int64_t> shape{rows / blk, cols / blk, blk, blk};
+      SmallVector<int64_t> strides{(cols / blk) * blk * blk, blk * blk, blk,
+                                   1};
+      auto layout = StridedLayoutAttr::get(ctx, /*offset=*/0, strides);
+      auto viewTy =
+          MemRefType::get(shape, mt.getElementType(), layout,
+                          mt.getMemorySpace());
+      Value view = rewriter.create<memref::ReinterpretCastOp>(
+          loc, viewTy, flatMem, 0, shape, strides);
+      auto tTy = RankedTensorType::get(shape, mt.getElementType());
+      return rewriter.create<bufferization::ToTensorOp>(
+          loc, tTy, view, /*restrict=*/true, /*writable=*/writable);
+    };
+
+    Value aFlat = flat(a);
+    Value bFlat = flat(b);
+    Value saFlat = flat(stageA);
+    Value sbFlat = flat(stageB);
+    Value cFlat = flat(acc);
+
+    // Cube-side ND->NZ transfer into L1 (PIPE_MTE2), no UB staging.
+    auto unit = rewriter.getUnitAttr();
+    rewriter.create<hivm::ND2NZOp>(loc, TypeRange{}, aFlat, saFlat, unit);
+    rewriter.create<hivm::ND2NZOp>(loc, TypeRange{}, bFlat, sbFlat, unit);
+
+    Value aView = fractalView(saFlat, M, K, /*writable=*/false);
+    Value bView = fractalView(sbFlat, K, N, /*writable=*/false);
+    Value cView = fractalView(cFlat, M, N, /*writable=*/true);
+    if (!aView || !bView || !cView)
+      return rewriter.notifyMatchFailure(op, "MMAD tile not fractal-aligned");
+
     Value init = rewriter.create<arith::ConstantIntOp>(
         loc, op.getInit().has_value() ? 1 : 0, 1);
     Value realM = rewriter.create<arith::ConstantIndexOp>(loc, M);
     Value realK = rewriter.create<arith::ConstantIndexOp>(loc, K);
     Value realN = rewriter.create<arith::ConstantIndexOp>(loc, N);
-    auto unit = rewriter.getUnitAttr();
-    // Tile buffers are lowered to flat memrefs; the rank-2 value seen here is
-    // only an unrealized cast of that flat allocation. Always work on the
-    // underlying flat memref so no rank-changing cast survives to codegen.
-    auto unwrapFlat = [](Value mem) -> Value {
-      if (auto cast = mem.getDefiningOp<UnrealizedConversionCastOp>()) {
-        if (cast->getNumOperands() == 1 &&
-            isa<MemRefType>(cast->getOperand(0).getType()))
-          return cast->getOperand(0);
-      }
-      return mem;
-    };
-    auto to2DTensor = [&](Value mem, Type bufType) -> Value {
-      auto bufTy = dyn_cast<tile::BufType>(bufType);
-      if (!bufTy)
-        return mem;
-      auto shape = llvm::SmallVector<int64_t>(bufTy.getShape());
-      if (shape.size() != 2)
-        return mem;
-      mem = unwrapFlat(mem);
-      auto memTy = dyn_cast<MemRefType>(mem.getType());
-      if (!memTy)
-        return mem;
-      auto tTy = RankedTensorType::get(shape, memTy.getElementType());
-      if (memTy.getRank() == 2)
-        return rewriter.create<bufferization::ToTensorOp>(
-            loc, tTy, mem, /*restrict=*/true, /*writable=*/false);
-      if (memTy.getRank() != 1)
-        return mem;
-      auto flatTy = RankedTensorType::get({memTy.getNumElements()},
-                                          memTy.getElementType());
-      Value flat = rewriter.create<bufferization::ToTensorOp>(
-          loc, flatTy, mem, /*restrict=*/true, /*writable=*/false);
-      ReassociationIndices group{0, 1};
-      return rewriter.create<tensor::ExpandShapeOp>(
-          loc, tTy, flat, ArrayRef<ReassociationIndices>{group});
-    };
-    auto toFractalCTensor = [&](Value mem, Type bufType) -> Value {
-      auto bufTy = dyn_cast<tile::BufType>(bufType);
-      if (!bufTy)
-        return mem;
-      mem = unwrapFlat(mem);
-      auto memTy = dyn_cast<MemRefType>(mem.getType());
-      if (!memTy)
-        return mem;
-      auto shape = llvm::SmallVector<int64_t>(bufTy.getShape());
-      if (shape.size() != 2)
-        return mem;
-      constexpr int64_t blk = 16;
-      int64_t M = shape[0], N = shape[1];
-      if (M % blk || N % blk)
-        return mem;
-      llvm::SmallVector<int64_t> fshape{M / blk, N / blk, blk, blk};
-      llvm::SmallVector<int64_t> strides{(N / blk) * blk * blk, blk * blk, blk,
-                                        1};
-      auto viewTy = MemRefType::get(fshape, memTy.getElementType(),
-                                    MemRefLayoutAttrInterface{},
-                                    memTy.getMemorySpace());
-      Value view = rewriter.create<memref::ReinterpretCastOp>(
-          loc, viewTy, mem, 0, fshape, strides);
-      auto tTy = RankedTensorType::get(fshape, memTy.getElementType());
-      return rewriter.create<bufferization::ToTensorOp>(
-          loc, tTy, view, /*restrict=*/true, /*writable=*/true);
-    };
-    Value aView = to2DTensor(a, op.getA().getType());
-    Value bView = to2DTensor(b, op.getB().getType());
-    Value cView = toFractalCTensor(acc, op.getAcc().getType());
     auto mmad = rewriter.create<hivm::MmadL1Op>(
         loc, TypeRange{cView.getType()}, aView, bView, init, realM, realK,
         realN, cView,
@@ -763,19 +796,33 @@ struct TileCubeLaunchToHIVM : OpRewritePattern<tile::CubeLaunchOp> {
         op.getTransposeB().has_value() ? unit : UnitAttr{},
         /*enable_HF32=*/UnitAttr{}, /*enable_I4=*/UnitAttr{});
     mmad->setAttr("already_set_real_mkn", rewriter.getUnitAttr());
-    auto rewire = [&](hivm::FixpipeOp fp) {
-      Value src = fp.getSrc();
-      bool match = (src == acc);
-      if (!match) {
-        if (auto cast = src.getDefiningOp<UnrealizedConversionCastOp>())
-          match = cast->getNumOperands() == 1 &&
-                  cast->getOperand(0) == op.getAcc();
-      }
-      if (match)
-        fp.getSrcMutable().assign(mmad.getResult(0));
-    };
-    if (Block *block = op->getBlock())
-      block->walk(rewire);
+
+    // Drain L0C directly into the GM output (no UB intermediate).
+    auto dTy = dyn_cast<MemRefType>(dst.getType());
+    if (!dTy)
+      return rewriter.notifyMatchFailure(op, "Fixpipe dst must be a memref");
+    SmallVector<int64_t> dshape{M, N};
+    SmallVector<int64_t> dstrides{N, 1};
+    auto dstLayout = StridedLayoutAttr::get(ctx, /*offset=*/0, dstrides);
+    auto dstViewTy = MemRefType::get(dshape, dTy.getElementType(), dstLayout,
+                                     dTy.getMemorySpace());
+    Value dstView = rewriter.create<memref::ReinterpretCastOp>(
+        loc, dstViewTy, dst, 0, dshape, dstrides);
+
+    auto preQuant = hivm::FixpipePreQuantMode::NO_QUANT;
+    if (dTy.getElementType().isF16())
+      preQuant = hivm::FixpipePreQuantMode::F322F16;
+    else if (dTy.getElementType().isBF16())
+      preQuant = hivm::FixpipePreQuantMode::F322BF16;
+    rewriter.create<hivm::FixpipeOp>(
+        loc, TypeRange{}, mmad.getResult(0), dstView,
+        hivm::FixpipeDMAModeAttr::get(ctx, hivm::FixpipeDMAMode::NZ2ND),
+        hivm::FixpipeDualDstModeAttr(), hivm::FixpipeSubBlockAttr(),
+        hivm::FixpipePreQuantModeAttr::get(ctx, preQuant),
+        hivm::FixpipePreReluModeAttr(), BoolAttr(), BoolAttr(), Value{});
+
+    (void)elemA;
+    (void)elemC;
     rewriter.eraseOp(op);
     return success();
   }
@@ -803,7 +850,10 @@ struct CommonIRTensorViewToHIVMPass
     : public mlir::triton::impl::CommonIRTensorViewToHIVMBase<
           CommonIRTensorViewToHIVMPass> {
   void runOnOperation() override {
-    getOperation().walk([](triton::FuncOp func) { legalizeTvPtrSignature(func); });
+    getOperation().walk([](triton::FuncOp func) {
+      legalizeTvPtrSignature(func);
+      legalizeCubeLaunchPtrArgs(func);
+    });
     RewritePatternSet patterns(&getContext());
     patterns.add<TileLoadFromView, TileStoreToView, TileCubeLaunchToHIVM>(&getContext());
     if (failed(applyPatternsAndFoldGreedily(getOperation(), std::move(patterns))))

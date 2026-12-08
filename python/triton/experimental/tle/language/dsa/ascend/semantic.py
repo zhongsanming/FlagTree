@@ -321,14 +321,16 @@ def tile_cube_launch(a: buffer, b: buffer, acc: buffer, stage_a: buffer, stage_b
                      transpose_b: bool, init: bool, mma: str, builder: ir.builder):
     """Launch Cube work using tile.cube_launch."""
     for name, value in [
-        ("a", a),
-        ("b", b),
         ("acc", acc),
         ("stage_a", stage_a),
         ("stage_b", stage_b),
     ]:
         if not isinstance(value, buffer):
             raise TypeError(f"{name} must be a buffer")
+    # Fused semantics: a/b are GM inputs and dst is the GM output.
+    for name, value in [("a", a), ("b", b), ("dst", dst)]:
+        if not hasattr(value, "handle"):
+            raise TypeError(f"{name} must be a tensor or buffer")
     builder.create_tile_cube_launch(
         a.handle,
         b.handle,
