@@ -568,3 +568,34 @@ Next options:
 - Custom compiler rebuild from the rebased tree is in progress; the verified
   runnable path remains the stock CANN compiler
   (`TRITON_ASCEND_BISHENGIR=system`).
+
+
+## Rebase verified: custom compiler matches stock (2026-12-09)
+
+After the rebase, the custom compiler built from `ff18b9eea` needed:
+
+- `third-party/llvm-project` updated to `8996493` (defines `HiF8`) and
+  `third-party/shmem` to `9b8937` (the SHAs pinned by `ff18b9eea`),
+- one brace fix in the `HIVMDMAOps.cpp` conflict resolution,
+- a full template rebuild (the `meta_op.*.bc` groups are `ALL` targets, not
+  dependencies of `bishengir-compile`).
+
+With the rebuilt binaries and regenerated templates staged into the payload,
+the earlier `set_mte2_nz_para` scalar fault is gone:
+
+```
+fused 64    allclose True
+fused 128   allclose True   (maxdiff 0.015625)
+fused 256   allclose True   (maxdiff 0.03125)
+vendor      allclose True   (maxdiff 0.0078125)
+```
+
+So one (rebased) compiler now supports both the vendor tensor path and the
+fused all-Cube TLE path.  `TRITON_ASCEND_BISHENGIR=system` remains available
+as a fallback/comparison switch.
+
+Pushed branches with the same name `tle-tla-principle`:
+
+- `zhongsanming/FlagTree-AscendNPU-IR` (`b569e506c` + brace fix)
+- `zhongsanming/flir` (`7b70e45`)
+- `zhongsanming/FlagTree` (this experiment log + patch snapshot)

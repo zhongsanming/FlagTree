@@ -50,10 +50,10 @@ index 4ee6c4a4e..b816b5439 100644
      return;
  
 diff --git a/bishengir/lib/Dialect/HIVM/IR/HIVMDMAOps.cpp b/bishengir/lib/Dialect/HIVM/IR/HIVMDMAOps.cpp
-index f9f3021ec..a89452c25 100644
+index f9f3021ec..da6cb4792 100644
 --- a/bishengir/lib/Dialect/HIVM/IR/HIVMDMAOps.cpp
 +++ b/bishengir/lib/Dialect/HIVM/IR/HIVMDMAOps.cpp
-@@ -281,8 +281,14 @@ static LogicalResult verifyPadMode(LoadOp op) {
+@@ -281,8 +281,13 @@ static LogicalResult verifyPadMode(LoadOp op) {
      // axes declared as broadcast, which verifyBroadcastAxes owns.
      if (!op.getBroadcastAxesAttr() &&
          failed(verifyCompatibleShape(srcShape, dstShape))) {
@@ -66,11 +66,10 @@ index f9f3021ec..a89452c25 100644
 +      if (!sameElementCount)
 +        return op.emitOpError(
 +            "pad_mode unset or PadNull: src and dst shapes must match!");
-+    }
      }
  
      if (op.getPadValue()) {
-@@ -636,7 +642,10 @@ LogicalResult LoadOp::verify() {
+@@ -636,7 +641,10 @@ LogicalResult LoadOp::verify() {
    }
  
    if (srcOperType.getRank() != dstOperType.getRank()) {
@@ -82,7 +81,7 @@ index f9f3021ec..a89452c25 100644
    }
  
  
-@@ -750,7 +759,10 @@ LogicalResult StoreOp::verify() {
+@@ -750,7 +758,10 @@ LogicalResult StoreOp::verify() {
    if (srcOperType.getRank() != dstOperType.getRank() ||
        failed(verifyCompatibleShape(srcOperType.getShape(),
                                     dstOperType.getShape()))) {
@@ -94,7 +93,7 @@ index f9f3021ec..a89452c25 100644
    }
  
    // check mem space in case of memref
-@@ -929,14 +941,20 @@ LogicalResult CopyOp::verify() {
+@@ -929,14 +940,20 @@ LogicalResult CopyOp::verify() {
    auto srcShape = srcOperType.getShape();
    auto dstShape = dstOperType.getShape();
    if (srcOperType.getRank() != dstOperType.getRank()) {
