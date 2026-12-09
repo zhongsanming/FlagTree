@@ -693,6 +693,13 @@ static void legalizeCubeLaunchPtrArgs(triton::FuncOp func) {
         argIndices.insert(ba.getArgNumber());
     }
   });
+  // A decomposed fixpipe may drain straight to a GM pointer argument.
+  func.walk([&](tile::FixpipeOp op) {
+    auto ba = dyn_cast<BlockArgument>(op.getDst());
+    if (ba && ba.getOwner() == &entry &&
+        isa<triton::PointerType>(ba.getType()))
+      argIndices.insert(ba.getArgNumber());
+  });
   // Decomposed stage loads take a TensorView built over the GM base pointer.
   func.walk([&](tile::LoadL1Op op) {
     Value v = op.getSrc();

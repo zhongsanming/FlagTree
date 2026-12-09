@@ -1078,3 +1078,17 @@ The tensor-chain form (`acc_t = tile_mmad(...)`, `tile_fixpipe(acc_t, ...)`)
 is still required.  A compiler-side fix would need the MMAD lowering to
 materialize its result back into the accumulator buffer when the result is
 unused (or a real in-place buffer effect).
+
+
+## Decomposed drains: L0C -> GM and L0C -> UB (2026-12-09)
+
+`tile_fixpipe` now accepts a GM pointer as its destination, so the decomposed
+API exposes the design's two explicit drains:
+
+    tile_fixpipe(acc_t, C, c_offset=pid_m*BM*N + pid_n*BN, ldc=N)  # GM
+    tile_fixpipe(acc_t, c_ub)                                       # UB + epilogue
+
+`matmul_decomposed_gm.py` (2-stage K loop, direct GM drain) is correct for
+`SZ=128/256, K=512`.  The GM drain writes a full `[BM, BN]` tile, so it is
+aligned-only (a boundary block would write past the matrix); boundary shapes
+must use the UB drain where `tile_store` masks the valid prefix.

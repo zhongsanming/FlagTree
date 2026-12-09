@@ -734,7 +734,13 @@ def tile_fixpipe(src, dst, dma_mode="nz2nd", c_offset=0, ldc=None,
     dma_mode = _unwrap_if_constexpr(dma_mode)
     c_offset = _unwrap_if_constexpr(c_offset)
     if ldc is None:
-        ldc = dst.shape[1]
+        if isinstance(dst, buffer):
+            ldc = dst.shape[1]
+        elif hasattr(src, "shape") and len(src.shape) == 4:
+            # Fractal accumulator: recover the logical N.
+            ldc = src.shape[1] * 16
+        else:
+            ldc = 0
     ldc = _unwrap_if_constexpr(ldc)
     tle_semantic.tile_fixpipe(src, dst, dma_mode, c_offset, ldc,
                               _semantic.builder)

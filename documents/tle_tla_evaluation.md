@@ -14,6 +14,7 @@
 | dtype coverage | green: f16/bf16/f32 inputs, f16/bf16/f32 drain |
 | K loop + `transpose_b` composition | green (`SZ=256, K=512`, B stored `[N,K]`) |
 | boundary (non-multiple) shapes | green in the decomposed path (padded L1 + valid-prefix store) |
+| decomposed drains | both: L0C->GM (aligned, direct) and L0C->UB (epilogue/boundary) |
 | L0C → UB + vector epilogue | green (f16/bf16, multiply epilogue) |
 | Richer vector epilogue (scale+bias+ReLU) | green |
 | FP4 quantization epilogue | blocked: no Ascend FP4 intrinsics in this tree |

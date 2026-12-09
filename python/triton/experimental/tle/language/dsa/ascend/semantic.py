@@ -382,9 +382,9 @@ def tile_mmad(stage_a, stage_b, acc, clear_accum, real_m, real_k, real_n,
 
 
 def tile_fixpipe(src, dst, dma_mode, c_offset, ldc, builder):
-    """Drain an L0C accumulator into a UB/GM destination through tile.fixpipe."""
-    if not isinstance(dst, buffer):
-        raise TypeError("tile_fixpipe dst must be a buffer")
+    """Drain an L0C accumulator into a UB tile or a GM pointer/tensor."""
+    if not isinstance(dst, (buffer, tl.tensor)):
+        raise TypeError("tile_fixpipe dst must be a buffer or a GM tensor")
     src_handle = src.handle if hasattr(src, "handle") else src
     builder.create_tile_fixpipe(
         src_handle, dst.handle, _tle_as_index(c_offset, builder),
