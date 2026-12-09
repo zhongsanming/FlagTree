@@ -1018,3 +1018,21 @@ combinations) and `matmul_decomposed_tb.py` (decomposed, B `[N,K]`, SZ=128 and
 Pitfall for hand-written kernels: with `transpose_a` the A GM offset is a
 column offset (`pid_m*BM`), not `pid_m*BM*lda`; using the row stride there
 silently reads past the tile on multi-block grids.
+
+
+## Dtype coverage and transpose composition (2026-12-09)
+
+Dtype matrix on the fused Cube path (`matmul_dtype.py`, 128x64x128, tile 64):
+
+    f16  -> f16   maxdiff 0.012   ok
+    bf16 -> bf16  maxdiff 0.086   ok
+    f16  -> f32   maxdiff 0.00001 ok
+    bf16 -> f32   maxdiff 0.00000 ok
+    f32  -> f32   maxdiff 0.00000 ok
+
+So the explicit path already covers f16/bf16/f32 inputs and a float32 drain
+(the Fixpipe `pre_quant` is `NO_QUANT` for f32, `F322F16/F322BF16` otherwise).
+
+Composition: the decomposed K loop (2-stage pool, runtime `clear_accum`) with
+`transpose_b` (B stored `[N, K]`) computes `A @ B^T` correctly for
+`SZ=128/256, K=512` (`matmul_decomposed_tb_loop.py`, maxdiff 0.030/0.031).

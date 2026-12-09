@@ -11,6 +11,8 @@
 | decomposed API (`tile_pool`/`tile_load_l1`/`tile_mmad`/`tile_fixpipe`) | green: K loop, UB drain, f16/bf16 |
 | tile geometry (`BM/BN` 32-128, `BK` 64-256) | green after the NZ block-order fix |
 | `transpose_a` / `transpose_b` | green (fused + decomposed, multi-block) |
+| dtype coverage | green: f16/bf16/f32 inputs, f16/bf16/f32 drain |
+| K loop + `transpose_b` composition | green (`SZ=256, K=512`, B stored `[N,K]`) |
 | L0C → UB + vector epilogue | green (f16/bf16, multiply epilogue) |
 | Richer vector epilogue (scale+bias+ReLU) | green |
 | FP4 quantization epilogue | blocked: no Ascend FP4 intrinsics in this tree |
