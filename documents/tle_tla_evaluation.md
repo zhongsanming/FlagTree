@@ -8,6 +8,7 @@
 | explicit fused Cube primitive (`nd2nz` → `mmadL1` → `fixpipe`) | green for `K = BK` (64) |
 | multi-block M/N (offsets + leading dims) | green (`128x128x64`, 2x2 grid; `256x256x512`) |
 | K > BK accumulation | green: 2-stage L1 pool + runtime `clear_accum` (K up to 1024) |
+| decomposed API (`tile_pool`/`tile_load_l1`/`tile_mmad`/`tile_fixpipe`) | green: K loop, UB drain, f16/bf16 |
 | L0C → UB + vector epilogue | green (f16/bf16, multiply epilogue) |
 | Richer vector epilogue (scale+bias+ReLU) | green |
 | FP4 quantization epilogue | blocked: no Ascend FP4 intrinsics in this tree |
@@ -34,6 +35,24 @@ tile_cube_wait()
   pointer arithmetic in the lowering.
 - `skip_fixpipe` was intended for K accumulation; it is not yet usable.
 
+The decomposed form (closest to the design document):
+
+```python
+a_pool = tile_pool([([BM, BK], dtype, L1)], stages=2)
+a_view = tle.make_tensor_view(A, (M, K), (K, 1), tile=(BM, BK))
+sa = a_pool.stage(0).get(0)
+tile_load_l1(a_view, [pid_m, 0], out=sa)
+acc_t = tile_mmad(sa, sb, acc, clear_accum=True, real_m=BM, real_k=BK, real_n=BN)
+for k in range(BK, K, BK):
+    sa = a_pool.stage((k // BK) % 2).get(0)
+    tile_load_l1(a_view, [pid_m, k // BK], out=sa)
+    acc_t = tile_mmad(sa, sb, acc_t, clear_accum=False, real_m=BM, real_k=BK, real_n=BN)
+tile_fixpipe(acc_t, c_ub)
+```
+
+The `acc_t` chain is required: a post-loop `tile_fixpipe(acc_buffer, ...)`
+lowers to an unconnected `to_tensor` read of L0C and is rejected by codegen.
+
 ## User-friendliness
 
 Good:
@@ -48,10 +67,15 @@ Rough edges:
 - Address-space objects (`L1`, `L0C`) must be passed as `tl.constexpr`
   arguments: the JIT re-creates the module-level objects between compile and
   launch and trips its “global changed” check otherwise.
-- K-loop ergonomics: the loop works with a runtime `init` operand, but the
-  user must hand-roll a 2-stage L1 pool with `tile_subview` and the per-step
-  GM element offsets; `tile_pool`/`tile_load_l1`/`tile_mmad` are not exposed
-  yet.
+- Accumulator ergonomics: `tile_mmad` returns an opaque fractal (NZ)
+  accumulator tensor that must be threaded through the K loop
+  (`acc_t = tile_mmad(sa, sb, acc_t, ...)`); the doc's buffer form
+  `tile_mmad(...); tile_fixpipe(acc, ...)` still needs a compiler-visible
+  ordering token.
+- The first K block is peeled so the accumulator handle starts from the L0C
+  buffer; the loop itself is written with `tile_pool(stages=2)`.
+- `tile_load_l1` takes tile-grid indices (`[pid_m, k // BK]`); the doc's
+  `[pid_m * BM, k]` element form needs a strided view with traversal 1.
 - Tile buffers are flattened to 1-D memrefs internally; subviews are lowered
   back to 2-D views, which is invisible to users but constrains future tiling.
 - Debug builds: a plain `ninja` fails on CANN's new BMU dialect; use
@@ -62,11 +86,16 @@ Rough edges:
 
 ## Performance
 
-`benchmark_pool.py`, `512x512x512`, tile 64, 8x8 grid, 8 K steps (shared
-NPU, indicative):
+`benchmark_pool.py` / `benchmark_decomposed.py`, `512x512x512`, tile 64,
+8x8 grid, 8 K steps (shared NPU, indicative):
 
-    pool (explicit K loop)  29.6 us   9.07 TFLOPS
-    vendor tl.dot           26.7 us  10.07 TFLOPS   (ratio 1.11)
+    fused tile_cube_launch  27.7 us   9.68 TFLOPS
+    decomposed doc API      30.8 us   8.71 TFLOPS   (~1.11x fused)
+    vendor tl.dot           27.5 us   9.77 TFLOPS
+
+The decomposed path is correct but ~11% slower than fused/vendor because the
+K loop is serialized (load -> mmad each step) and the L1 stage subview is
+re-materialized per iteration.
 
 The earlier 512x512x64 numbers were latency bound; with 8 K steps the Cube
 pipe is fed and the explicit path reaches vendor parity.
@@ -135,9 +164,10 @@ Double-buffered L1 (2 stages) is expressed as
 
 ## Design recommendations
 
-1. **Keep the fused primitive**, but also expose the decomposed pieces
-   (`tile_nd2nz`/`tile_cube_mma`/`tile_fixpipe`) so users can build epilogues
-   and K loops explicitly. The fused op is a convenience wrapper.
+1. **Keep the fused primitive and the decomposed pieces** (now both exist:
+   `tile_cube_launch` and `tile_pool`/`tile_load_l1`/`tile_mmad`/`tile_fixpipe`).
+   Give the accumulator a real SSA token so the doc's buffer-semantics
+   `tile_fixpipe(acc, ...)` works without peeling the first K block.
 2. **Two explicit drains**: `L0C→GM` (all-Cube, this milestone) and
    `L0C→UB` (MIX, vector epilogue / FP4). Make the drain a parameter, not a
    hidden default.
@@ -153,9 +183,9 @@ Double-buffered L1 (2 stages) is expressed as
 
 ## Next steps (priority)
 
-1. Expose the doc's decomposed API (`tile_pool(stages=2)`,
-   `tile_load_l1`, `tile_mmad(clear_accum, real_m/k/n)`, `tile_fixpipe`) on
-   top of the working lowering.
+1. Software-pipeline the decomposed K loop (double-buffer `nd2nz` against
+   `mmad`) to close the ~11% gap to fused/vendor; add cross-pipe sync
+   (`tle.pipe` / barrier) as needed.
 2. UB drain + vector epilogue: done (scale/bias/ReLU); FP4 needs the
    vector-register layer / toolchain support.
 3. Add transpose/non-multiple-of-16 robustness tests.

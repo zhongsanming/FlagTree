@@ -883,3 +883,53 @@ Benchmark (`benchmark_pool.py`, 512x512x512, tile 64, 8x8 grid, 8 K steps):
 So the explicit loop is at vendor parity on the shared die, and eight K steps
 cost almost the same as one K=64 step did before (the earlier 27 us figure was
 latency bound, not cube bound).
+
+
+## Decomposed Cube API (2026-12-09)
+
+The doc's explicit pipeline is now exposed:
+
+- FLIR: `tile.load_l1` (GM TensorView tile -> L1), `tile.mmad` (one L1 x L1
+  product into L0C, runtime `init`, `real_m/k/n`), `tile.fixpipe` (L0C -> UB or
+  GM).
+- Frontend: `tile_pool([(shape, dtype, space)], stages=N)` (multi-buffered
+  pool with `.stage(i).get(j)`), `tile_load_l1(view, index, out=slot)`,
+  `tile_mmad(...)` -> accumulator handle, `tile_fixpipe(src, dst)`.
+- Lowering: `tile.load_l1` -> `hivm.hir.nd2nz` (reusing the TensorView access
+  analysis), `tile.mmad` -> `hivm.hir.mmadL1`, `tile.fixpipe` ->
+  `hivm.hir.fixpipe` (nz2nd, UB or GM).  The pointer-argument legalization was
+  extended to `load_l1` sources.
+
+Design finding: **the accumulator must be an SSA token, not a buffer.**
+`tile_fixpipe(acc_buffer, dst)` after a K loop lowers to a `to_tensor` read of
+the L0C buffer and codegen rejects it (`'memref.alloc' op error: read before
+first write`): the L0C allocation has no connected writer because the MMAD
+writes go through the MMAD result tensor.  The working shape is the
+`tl.dot`-style accumulator chain, with the first K block peeled:
+
+    acc_t = tile_mmad(sa0, sb0, acc, clear_accum=True, ...)     # acc = L0C buf
+    for k in range(BK, K, BK):
+        ...
+        acc_t = tile_mmad(sa, sb, acc_t, clear_accum=False, ...)
+    tile_fixpipe(acc_t, c_ub)
+
+The op result is the fractal (NZ) L0C tile `[M/16, N/16, 16, 16]`; the frontend
+keeps it opaque and `tile_fixpipe` recovers `M/N` from it.  This is the one
+place where the doc's buffer-semantics form does not map onto the current
+tensor-based HIVM pipeline: an ordering token (or a real in-place buffer
+effect) is needed to support `tile_mmad(...); tile_fixpipe(acc, ...)` verbatim.
+
+Verified (`matmul_decomposed.py`): `SZ=128 K=64/128/512`, `SZ=256 K=512`, and
+bf16 `SZ=128 K=256`, all `allclose True` (maxdiff 0.0-0.0625).  Regressions
+(fused GM, fused UB, fused K loop) stay green.
+
+Benchmark (`benchmark_decomposed.py`, `512x512x512`, tile 64, 8x8 grid, shared
+NPU):
+
+    decomposed   30.8 us   8.71 TFLOPS
+    fused        27.7 us   9.68 TFLOPS
+    vendor       27.5 us   9.77 TFLOPS
+
+The decomposed form is ~11% slower: the loop is serialized and each iteration
+re-materializes the L1 stage subview (no cross-iteration software pipelining).
+That is the next optimization target, not a correctness issue.
