@@ -294,6 +294,31 @@ struct TileSubviewToMemrefSubview : public OpRewritePattern<tile::SubViewOp> {
     Value sourceMemRef = getAsMemRef(op.getOperand(0), rewriter);
     auto sourceMemRefType = mlir::cast<MemRefType>(sourceMemRef.getType());
 
+    // tile buffers are stored in flattened (1-D) memrefs.  A subview of a
+    // multi-dimensional tile therefore needs the original buffer shape to
+    // form a legal memref.subview: re-view the flat buffer with the tile's
+    // rank and row-major strides first.
+    if (auto bufTy = dyn_cast<tile::BufType>(op.getOperand(0).getType())) {
+      auto shape = bufTy.getShape();
+      if (sourceMemRefType.getRank() != static_cast<int64_t>(shape.size()) &&
+          sourceMemRefType.getRank() == 1) {
+        SmallVector<int64_t> strides(shape.size(), 1);
+        for (int i = static_cast<int>(shape.size()) - 2; i >= 0; --i)
+          strides[i] = strides[i + 1] * shape[i + 1];
+        auto viewTy = MemRefType::get(shape, bufTy.getElementType(),
+                                       MemRefLayoutAttrInterface{},
+                                       sourceMemRefType.getMemorySpace());
+        sourceMemRef = rewriter.create<memref::ReinterpretCastOp>(
+            op.getLoc(), viewTy, sourceMemRef, 0, shape, strides);
+        sourceMemRefType = viewTy;
+      }
+    }
+
+    if (sourceMemRefType.getRank() !=
+        static_cast<int64_t>(op.getOffsets().size()))
+      return rewriter.notifyMatchFailure(
+          op, "subview rank does not match its source buffer");
+
     // 2. Map dynamic offsets directly to OpFoldResult
     SmallVector<OpFoldResult> mixedOffsets = llvm::to_vector<4>(llvm::map_range(
         op.getOffsets(), [](Value v) { return OpFoldResult(v); }));
@@ -864,9 +889,12 @@ void CommonIRToHIVMPass::runOnOperation() {
     }                                                                          \
   }
 
+  // Lower tile.subview before tile.alloc is flattened to a 1-D memref: the
+  // subview pattern needs the 2-D buffer shape to build memref.subview, and
+  // the rank-changing cast it creates is realized afterwards.
+  APPLY_REWRITE_PATTERN(TileSubviewToMemrefSubview);
   APPLY_REWRITE_PATTERN(TileAllocToMemRef);
   APPLY_REWRITE_PATTERN(RealizeRankChangingMemRefCast);
-  APPLY_REWRITE_PATTERN(TileSubviewToMemrefSubview);
   APPLY_REWRITE_PATTERN(TileToTensorEliminate);
   APPLY_REWRITE_PATTERN(TileCopyToHIVM);
   APPLY_REWRITE_PATTERN(TileStoreTensorToHIVM);

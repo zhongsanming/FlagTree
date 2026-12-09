@@ -98,8 +98,23 @@ static Value getAsMemRef(Value val, PatternRewriter &rewriter) {
     }
   }
   Type targetTy;
-  if (auto bufTy = dyn_cast<tile::BufType>(val.getType()))
+  if (auto bufTy = dyn_cast<tile::BufType>(val.getType())) {
     targetTy = convertBufToMemRef(bufTy);
+    // A tile.subview stage carries a dynamic offset.  Give the cast the same
+    // strided layout as the lowered memref.subview so it folds to the memref
+    // once CommonIRToHIVM lowers the subview.
+    if (val.getDefiningOp<tile::SubViewOp>()) {
+      auto shape = bufTy.getShape();
+      if (shape.size() == 2) {
+        auto memTy = cast<MemRefType>(targetTy);
+        auto layout = StridedLayoutAttr::get(
+            val.getContext(), ShapedType::kDynamic,
+            ArrayRef<int64_t>{shape[1], 1});
+        targetTy = MemRefType::get(shape, bufTy.getElementType(), layout,
+                                   memTy.getMemorySpace());
+      }
+    }
+  }
   else if (auto tensorTy = dyn_cast<tile::TensorType>(val.getType()))
     targetTy = convertTensorToMemRef(tensorTy);
   else if (auto rankedTy = dyn_cast<RankedTensorType>(val.getType())) {
@@ -801,8 +816,7 @@ struct TileCubeLaunchToHIVM : OpRewritePattern<tile::CubeLaunchOp> {
     Value bView = asTensor(sb4D, /*writable=*/false);
     Value cView = asTensor(c4D, /*writable=*/true);
 
-    Value init = rewriter.create<arith::ConstantIntOp>(
-        loc, op.getInit().has_value() ? 1 : 0, 1);
+    Value init = op.getInit();
     Value realM = rewriter.create<arith::ConstantIndexOp>(loc, M);
     Value realK = rewriter.create<arith::ConstantIndexOp>(loc, K);
     Value realN = rewriter.create<arith::ConstantIndexOp>(loc, N);

@@ -602,7 +602,7 @@ void init_tle_dsa_ir(py::module &&m) {
            [](TritonOpBuilder &self, Value &a, Value &b, Value &acc,
               Value &stageA, Value &stageB, Value &dst, Value &aOffset,
               Value &bOffset, Value &cOffset, Value &lda, Value &ldb,
-              Value &ldc, bool transposeA, bool transposeB, bool init,
+              Value &ldc, Value &init, bool transposeA, bool transposeB,
               bool skipFixpipe, std::string mma) -> void {
              auto &builder = self.getBuilder();
              auto unitAttr = builder.getUnitAttr();
@@ -613,13 +613,18 @@ void init_tle_dsa_ir(py::module &&m) {
                return builder.create<arith::IndexCastOp>(
                    builder.getUnknownLoc(), indexType, v);
              };
+             auto toI1 = [&](Value v) -> Value {
+               if (v.getType().isInteger(1))
+                 return v;
+               return builder.create<arith::TruncIOp>(
+                   builder.getUnknownLoc(), builder.getI1Type(), v);
+             };
              self.create<mlir::triton::tile::CubeLaunchOp>(
                  a, b, acc, stageA, stageB, dst, toIndex(aOffset),
                  toIndex(bOffset), toIndex(cOffset), toIndex(lda), toIndex(ldb),
-                 toIndex(ldc),
+                 toIndex(ldc), toI1(init),
                  transposeA ? unitAttr : mlir::UnitAttr(),
                  transposeB ? unitAttr : mlir::UnitAttr(),
-                 init ? unitAttr : mlir::UnitAttr(),
                  skipFixpipe ? unitAttr : mlir::UnitAttr(),
                  mma.empty() ? mlir::StringAttr() : builder.getStringAttr(mma),
                  /*comment=*/mlir::StringAttr());

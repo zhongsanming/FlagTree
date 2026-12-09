@@ -336,8 +336,9 @@ def tile_cube_launch(a: buffer, b: buffer, acc: buffer, stage_a: buffer,
     builder.create_tile_cube_launch(
         a.handle, b.handle, acc.handle, stage_a.handle, stage_b.handle,
         dst.handle, as_index(a_offset), as_index(b_offset), as_index(c_offset),
-        as_index(lda), as_index(ldb), as_index(ldc), bool(transpose_a),
-        bool(transpose_b), bool(init), bool(skip_fixpipe),
+        as_index(lda), as_index(ldb), as_index(ldc),
+        scalar_constant(init, tl.int1, builder).handle, bool(transpose_a),
+        bool(transpose_b), bool(skip_fixpipe),
         str(mma) if mma is not None else "",
     )
 
