@@ -836,3 +836,50 @@ pool test:
 Next: make the subview-based L1 stages lower cleanly in `CommonIRToHIVM`
 (e.g. fold the `unrealized_cast`/reinterpret chain over `memref.subview`, or
 lower `tile.subview` before the TensorView pass), then retry the doc's K loop.
+
+
+## K loop unblocked: double-buffered L1 + dynamic clear_accum (2026-12-09)
+
+The doc-style K loop now works end to end.
+
+Two independent bugs blocked it:
+
+1. `tile.subview` lowering crashed in `TileSubviewToMemrefSubview`: tile
+   buffers are stored in **flattened 1-D memrefs** (`convertBufToMemRef`), so
+   the subview pattern saw a `memref<8192xf16>` source with 2-D
+   offsets/sizes/strides and `memref::SubViewOp::inferResultType` asserted
+   (`staticOffsets.size() == rank`).  Fixed by re-viewing the flat source with
+   the operand's `tile.buf` shape and row-major strides (a
+   `memref.reinterpret_cast`) before building the subview, and by lowering
+   `tile.subview` **before** `tile.alloc` is flattened.
+2. The `tile.subview` stage cast produced by `getAsMemRef` used an identity
+   layout while the lowered `memref.subview` is dynamic-offset strided; the
+   mismatch left an illegal memref->memref unrealized cast.  Fixed by giving
+   the stage cast the same `strided<[BK, 1], offset: ?>` layout so it folds
+   after subview lowering.
+
+With those fixes and `init` as a real i1 operand, the following passes:
+
+    a_l1 = tile_alloc([2*BM, BK], f16, L1)
+    b_l1 = tile_alloc([2*BK, BN], f16, L1)
+    for k in range(0, K, BK):
+        sa = tile_subview(a_l1, [((k//BK) % 2)*BM, 0], [BM, BK], [1, 1])
+        sb = tile_subview(b_l1, [((k//BK) % 2)*BK, 0], [BK, BN], [1, 1])
+        tile_cube_launch(A, B, acc, sa, sb, c_ub, init=(k == 0), ...)
+
+Verified (`matmul_pool.py`):
+`SZ=128 K=64/128/512`, `SZ=256 K=512`, `SZ=128 K=1024`, bf16 `SZ=128 K=256`
+all `allclose True` (maxdiff 0.0039-0.0625 f16, 3e-5 bf16).
+
+Gotcha: the harness must pass the element offset of the K block
+(`a_offset = pid_m*BM*K + k`, `b_offset = k*N + pid_n*BN`), not `k*BK`;
+with `K == BK` the two coincide, which masked this earlier.
+
+Benchmark (`benchmark_pool.py`, 512x512x512, tile 64, 8x8 grid, 8 K steps):
+
+    pool   29.6 us   9.072 TFLOPS
+    vendor 26.7 us  10.071 TFLOPS   (ratio 1.11)
+
+So the explicit loop is at vendor parity on the shared die, and eight K steps
+cost almost the same as one K=64 step did before (the earlier 27 us figure was
+latency bound, not cube bound).

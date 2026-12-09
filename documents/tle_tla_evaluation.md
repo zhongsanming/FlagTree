@@ -6,8 +6,8 @@
 |---|---|
 | vendor `tl.dot` + TensorView store baseline | green (`maxdiff 0.015625`, `allclose True`) |
 | explicit fused Cube primitive (`nd2nz` → `mmadL1` → `fixpipe`) | green for `K = BK` (64) |
-| multi-block M/N (offsets + leading dims) | green (`128x128x64`, 2x2 grid) |
-| K > BK accumulation | blocked (see below) |
+| multi-block M/N (offsets + leading dims) | green (`128x128x64`, 2x2 grid; `256x256x512`) |
+| K > BK accumulation | green: 2-stage L1 pool + runtime `clear_accum` (K up to 1024) |
 | L0C → UB + vector epilogue | green (f16/bf16, multiply epilogue) |
 | Richer vector epilogue (scale+bias+ReLU) | green |
 | FP4 quantization epilogue | blocked: no Ascend FP4 intrinsics in this tree |
@@ -48,8 +48,12 @@ Rough edges:
 - Address-space objects (`L1`, `L0C`) must be passed as `tl.constexpr`
   arguments: the JIT re-creates the module-level objects between compile and
   launch and trips its “global changed” check otherwise.
-- `init`/K-loop ergonomics: the current fused op needs a compile-time `init`;
-  a runtime loop with dynamic init and `skip_fixpipe` is not usable yet.
+- K-loop ergonomics: the loop works with a runtime `init` operand, but the
+  user must hand-roll a 2-stage L1 pool with `tile_subview` and the per-step
+  GM element offsets; `tile_pool`/`tile_load_l1`/`tile_mmad` are not exposed
+  yet.
+- Tile buffers are flattened to 1-D memrefs internally; subviews are lowered
+  back to 2-D views, which is invisible to users but constrains future tiling.
 - Debug builds: a plain `ninja` fails on CANN's new BMU dialect; use
   `ninja libtriton.so`, or fix the NPUIR/BMU integration.
 - The compiler choice matters: the bundled NPUIR build must match CANN's
@@ -57,6 +61,15 @@ Rough edges:
   `set_mte2_nz_para`/`mma_tile` level.
 
 ## Performance
+
+`benchmark_pool.py`, `512x512x512`, tile 64, 8x8 grid, 8 K steps (shared
+NPU, indicative):
+
+    pool (explicit K loop)  29.6 us   9.07 TFLOPS
+    vendor tl.dot           26.7 us  10.07 TFLOPS   (ratio 1.11)
+
+The earlier 512x512x64 numbers were latency bound; with 8 K steps the Cube
+pipe is fed and the explicit path reaches vendor parity.
 
 M=N=512, K=64, tile 64, 8x8 grid, Ascend 950DT (single NPU):
 
@@ -100,17 +113,25 @@ is blocked by the K-accumulation issue.
   tiles with BK=64 give wrong results.
 - `transpose_a`/`transpose_b` are not implemented in the geometry yet.
 
-## K > BK blocker (concrete)
+## K > BK accumulation (resolved)
 
-- Static unroll with `init=false` produces `hivm.hir.vadd` in
-  `NormalizeMatmul`; the kernel becomes MIX and the VF outliner emits a
-  `ptr<2>`/`ptr<5>` mismatch.
-- Runtime loop with a dynamic `init` operand compiles but gives wrong results
-  at K=128 and faults at K=512 (loop-carried L0C/L1 synchronization).
-- A whole-K tile (`BK=K`) computes only part of K.
+Earlier attempts failed for two reasons that were both lowering bugs, not
+missing hardware support:
 
-Needed: a Cube-only L0C accumulate path (avoid the `vadd` decomposition) with
-correct loop-carried L1/L0C WAR/RAW sync.
+- Static unroll with `init=false` produced `hivm.hir.vadd` because the
+  accumulate reached `NormalizeMatmul` as a tensor op; a **runtime `init`
+  operand** into `mmadL1` keeps it a Cube op.
+- The runtime loop then failed in `TileSubviewToMemrefSubview`: tile buffers
+  are flattened to 1-D memrefs, and the subview was rebuilt with a rank
+  mismatch (assert in `inferResultType`), plus an identity-layout stage cast
+  that could not fold into the dynamic-offset `memref.subview`.
+- Fixed by re-viewing the flat source with the buffer's 2-D shape, lowering
+  `tile.subview` before the alloc flattening, and giving the stage cast the
+  dynamic strided layout.
+
+Result: `K=64/128/512/1024`, f16 and bf16, multi-block, all correct.
+Double-buffered L1 (2 stages) is expressed as
+`tile_alloc([2*BM, BK]) + tile_subview(...)`.
 
 ## Design recommendations
 
@@ -132,10 +153,12 @@ correct loop-carried L1/L0C WAR/RAW sync.
 
 ## Next steps (priority)
 
-1. Fix the K accumulation (Cube-only accumulate + loop sync) → K=512 benchmark.
-2. UB drain + vector epilogue: done (scale/bias/ReLU); FP4 needs toolchain
-   support (no Ascend FP4 quant intrinsics in this tree).
-3. Add bf16/transpose/non-multiple-of-16 robustness tests.
-4. Tile-size and multi-buffer tuning; compare against the vendor path at
-   larger shapes.
+1. Expose the doc's decomposed API (`tile_pool(stages=2)`,
+   `tile_load_l1`, `tile_mmad(clear_accum, real_m/k/n)`, `tile_fixpipe`) on
+   top of the working lowering.
+2. UB drain + vector epilogue: done (scale/bias/ReLU); FP4 needs the
+   vector-register layer / toolchain support.
+3. Add transpose/non-multiple-of-16 robustness tests.
+4. Multi-buffer `nd2nz` + software pipelining inside the K loop (the loop is
+   currently serialized: load -> mmad -> fixpipe each step).
 5. Finish the BMU build integration so a plain `ninja` is green.
