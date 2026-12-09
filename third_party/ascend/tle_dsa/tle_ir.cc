@@ -612,7 +612,8 @@ void init_tle_dsa_ir(py::module &&m) {
            [](TritonOpBuilder &self, Value &a, Value &b, Value &acc,
               Value &stageA, Value &stageB, Value &dst, Value &aOffset,
               Value &bOffset, Value &cOffset, Value &lda, Value &ldb,
-              Value &ldc, Value &init, bool transposeA, bool transposeB,
+              Value &ldc, Value &mSize, Value &nSize, Value &kSize,
+              Value &init, bool transposeA, bool transposeB,
               bool skipFixpipe, std::string mma) -> void {
              auto &builder = self.getBuilder();
              auto unitAttr = builder.getUnitAttr();
@@ -632,7 +633,8 @@ void init_tle_dsa_ir(py::module &&m) {
              self.create<mlir::triton::tile::CubeLaunchOp>(
                  a, b, acc, stageA, stageB, dst, toIndex(aOffset),
                  toIndex(bOffset), toIndex(cOffset), toIndex(lda), toIndex(ldb),
-                 toIndex(ldc), toI1(init),
+                 toIndex(ldc), toIndex(mSize), toIndex(nSize), toIndex(kSize),
+                 toI1(init),
                  transposeA ? unitAttr : mlir::UnitAttr(),
                  transposeB ? unitAttr : mlir::UnitAttr(),
                  skipFixpipe ? unitAttr : mlir::UnitAttr(),

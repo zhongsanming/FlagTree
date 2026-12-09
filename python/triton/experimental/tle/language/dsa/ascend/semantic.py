@@ -321,6 +321,7 @@ def tile_cube_launch(a: buffer, b: buffer, acc: buffer, stage_a: buffer,
                      stage_b: buffer, dst, transpose_a: bool,
                      transpose_b: bool, init: bool, mma: str,
                      a_offset, b_offset, c_offset, lda, ldb, ldc,
+                     m_size, n_size, k_size,
                      skip_fixpipe: bool, builder: ir.builder):
     """Launch fused Cube work using tile.cube_launch."""
     for name, value in [("acc", acc), ("stage_a", stage_a), ("stage_b", stage_b)]:
@@ -337,6 +338,7 @@ def tile_cube_launch(a: buffer, b: buffer, acc: buffer, stage_a: buffer,
         a.handle, b.handle, acc.handle, stage_a.handle, stage_b.handle,
         dst.handle, as_index(a_offset), as_index(b_offset), as_index(c_offset),
         as_index(lda), as_index(ldb), as_index(ldc),
+        as_index(m_size), as_index(n_size), as_index(k_size),
         scalar_constant(init, tl.int1, builder).handle, bool(transpose_a),
         bool(transpose_b), bool(skip_fixpipe),
         str(mma) if mma is not None else "",

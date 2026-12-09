@@ -1119,3 +1119,28 @@ TensorView pass turns the buffer form into the equivalent chain form:
 Verified with `matmul_doc_form.py`: `K=64/128/512`, maxdiff 0.008-0.031,
 all `allclose True`.  All other regressions (chain form, GM drain, boundary,
 boundary+TB, fused GM/UB, transposes) stay green.
+
+
+## Fused-path boundaries: m_size/n_size/k_size (2026-12-09)
+
+`tile_cube_launch` now takes optional `m_size`/`n_size`/`k_size` extents
+(0 = unbounded).  With them the fused lowering:
+
+- derives each tile's (row, col) from its element offset and leading dim, so
+  the transpose layouts are covered too;
+- clamps the nd2nz GM source to the valid prefix and zero-pads the L1 stage
+  (`init_out_buffer` + `pad_value`), like the decomposed path;
+- clamps the Fixpipe GM destination to the valid M/N prefix, so boundary
+  blocks write only in-bounds elements (the Fixpipe accepts a dynamic-sized
+  subview).
+
+Verified (`matmul_fused_boundary.py`):
+
+    gm drain  M=N=130 K=64    maxdiff 0.0133  ok
+    gm drain  M=N=128 K=64    maxdiff 0.0125  ok (aligned)
+    K loop    M=N=64  K=70    maxdiff 0.0078  ok
+    K loop    M=N=64  K=128   maxdiff 0.0140  ok
+    K loop    M=N=130 K=130   maxdiff 0.0155  ok
+
+All existing regressions (fused GM/UB, fused K loop, decomposed, doc form,
+transposes, geometry sweep) stay green.

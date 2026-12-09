@@ -441,7 +441,9 @@ def tile_cube_launch(a, b, acc, stage_a, stage_b, dst,
                      transpose_a: bool = False, transpose_b: bool = False,
                      init: bool = False, mma: str = "",
                      a_offset=0, b_offset=0, c_offset=0,
-                     lda=None, ldb=None, ldc=None, skip_fixpipe: bool = False,
+                     lda=None, ldb=None, ldc=None,
+                     m_size=0, n_size=0, k_size=0,
+                     skip_fixpipe: bool = False,
                      _semantic=None, _generator=None):
     """Launch a fused Cube matmul using CommonIR tile.cube_launch.
 
@@ -463,6 +465,9 @@ def tile_cube_launch(a, b, acc, stage_a, stage_b, dst,
     tle_semantic.tile_cube_launch(a, b, acc, stage_a, stage_b, dst,
                                   transpose_a, transpose_b, init, mma,
                                   a_offset, b_offset, c_offset, lda, ldb, ldc,
+                                  _unwrap_if_constexpr(m_size),
+                                  _unwrap_if_constexpr(n_size),
+                                  _unwrap_if_constexpr(k_size),
                                   skip_fixpipe, _semantic.builder)
 
 

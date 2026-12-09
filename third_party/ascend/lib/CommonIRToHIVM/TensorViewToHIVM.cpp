@@ -1175,11 +1175,86 @@ struct TileCubeLaunchToHIVM : OpRewritePattern<tile::CubeLaunchOp> {
     Value aSrc2D = gmTile2D(a, sA[0], sA[1], op.getAOffset(), op.getLda());
     Value bSrc2D = gmTile2D(b, sB[0], sB[1], op.getBOffset(), op.getLdb());
 
+    // Optional M/N/K extents for boundary tiles.  A size of 0 means
+    // "unbounded"; otherwise the GM source is clamped to its valid prefix and
+    // the L1 stage is zero-padded through nd2nz.
+    auto constValue = [](Value v) -> std::optional<int64_t> {
+      if (auto c = v.getDefiningOp<arith::ConstantIndexOp>())
+        return c.value();
+      if (auto c = v.getDefiningOp<arith::ConstantIntOp>())
+        return c.value();
+      if (auto cast = v.getDefiningOp<arith::IndexCastOp>())
+        if (auto c = cast.getIn().getDefiningOp<arith::ConstantIntOp>())
+          return c.value();
+      return std::nullopt;
+    };
+    auto unbounded = [&](Value v) {
+      auto c = constValue(v);
+      return c && *c == 0;
+    };
+    auto clamp = [&](int64_t tile, Value bound, Value start) -> OpFoldResult {
+      if (unbounded(bound))
+        return rewriter.getIndexAttr(tile);
+      Value remaining = rewriter.create<arith::SubIOp>(loc, bound, start);
+      Value extent = rewriter.create<arith::ConstantIndexOp>(loc, tile);
+      Value m = rewriter.create<arith::MinSIOp>(loc, extent, remaining);
+      Value zero = rewriter.create<arith::ConstantIndexOp>(loc, 0);
+      Value clamped = rewriter.create<arith::MaxSIOp>(loc, m, zero);
+      return OpFoldResult(clamped);
+    };
+    auto clamp2D = [&](Value src, int64_t r, int64_t c, Value rowBound,
+                       Value rowStart, Value colBound, Value colStart) -> Value {
+      if (unbounded(rowBound) && unbounded(colBound))
+        return src;
+      SmallVector<OpFoldResult> offs{rewriter.getIndexAttr(0),
+                                     rewriter.getIndexAttr(0)};
+      SmallVector<OpFoldResult> sizes{clamp(r, rowBound, rowStart),
+                                      clamp(c, colBound, colStart)};
+      SmallVector<OpFoldResult> strides{rewriter.getIndexAttr(1),
+                                        rewriter.getIndexAttr(1)};
+      return rewriter.create<memref::SubViewOp>(loc, src, offs, sizes, strides);
+    };
+    auto divIndex = [&](Value off, Value ld) {
+      return rewriter.create<arith::DivSIOp>(loc, off, ld);
+    };
+    auto remIndex = [&](Value off, Value ld) {
+      return rewriter.create<arith::RemSIOp>(loc, off, ld);
+    };
+    bool boundsA = !unbounded(op.getMSize()) || !unbounded(op.getKSize());
+    bool boundsB = !unbounded(op.getKSize()) || !unbounded(op.getNSize());
+    bool boundsC = !unbounded(op.getMSize()) || !unbounded(op.getNSize());
+    if (boundsA)
+      aSrc2D = clamp2D(aSrc2D, sA[0], sA[1],
+                       transA ? op.getKSize() : op.getMSize(),
+                       divIndex(op.getAOffset(), op.getLda()),
+                       transA ? op.getMSize() : op.getKSize(),
+                       remIndex(op.getAOffset(), op.getLda()));
+    if (boundsB)
+      bSrc2D = clamp2D(bSrc2D, sB[0], sB[1],
+                       transB ? op.getNSize() : op.getKSize(),
+                       divIndex(op.getBOffset(), op.getLdb()),
+                       transB ? op.getKSize() : op.getNSize(),
+                       remIndex(op.getBOffset(), op.getLdb()));
+
     // Cube-side ND->NZ transfer into L1 (PIPE_MTE2), no UB staging.
     // The nd2nz template signature is (2-D GM src, 4-D NZ L1 dst).
     auto unit = rewriter.getUnitAttr();
-    rewriter.create<hivm::ND2NZOp>(loc, TypeRange{}, aSrc2D, sa4D, unit);
-    rewriter.create<hivm::ND2NZOp>(loc, TypeRange{}, bSrc2D, sb4D, unit);
+    if (boundsA) {
+      Value pad = rewriter.create<arith::ConstantOp>(
+          loc, rewriter.getZeroAttr(stageATy.getElementType()));
+      rewriter.create<hivm::ND2NZOp>(loc, TypeRange{}, aSrc2D, sa4D, unit,
+                                     /*init_out_buffer=*/true, pad);
+    } else {
+      rewriter.create<hivm::ND2NZOp>(loc, TypeRange{}, aSrc2D, sa4D, unit);
+    }
+    if (boundsB) {
+      Value pad = rewriter.create<arith::ConstantOp>(
+          loc, rewriter.getZeroAttr(stageBTy.getElementType()));
+      rewriter.create<hivm::ND2NZOp>(loc, TypeRange{}, bSrc2D, sb4D, unit,
+                                     /*init_out_buffer=*/true, pad);
+    } else {
+      rewriter.create<hivm::ND2NZOp>(loc, TypeRange{}, bSrc2D, sb4D, unit);
+    }
 
     Value aView = asTensor(sa4D, /*writable=*/false);
     Value bView = asTensor(sb4D, /*writable=*/false);
@@ -1220,6 +1295,11 @@ struct TileCubeLaunchToHIVM : OpRewritePattern<tile::CubeLaunchOp> {
             loc, viewTy, dst, 0, shape, strides);
       } else {
         dstView = gmTile2D(dst, M, N, op.getCOffset(), op.getLdc());
+        if (boundsC)
+          dstView = clamp2D(dstView, M, N, op.getMSize(),
+                            divIndex(op.getCOffset(), op.getLdc()),
+                            op.getNSize(),
+                            remIndex(op.getCOffset(), op.getLdc()));
       }
 
       auto preQuant = hivm::FixpipePreQuantMode::NO_QUANT;

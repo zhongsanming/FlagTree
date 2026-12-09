@@ -13,7 +13,7 @@
 | `transpose_a` / `transpose_b` | green (fused + decomposed, multi-block) |
 | dtype coverage | green: f16/bf16/f32 inputs, f16/bf16/f32 drain |
 | K loop + `transpose_b` composition | green (`SZ=256, K=512`, B stored `[N,K]`) |
-| boundary (non-multiple) shapes | green in the decomposed path (padded L1 + valid-prefix store) |
+| boundary (non-multiple) shapes | green in both paths (padded L1; fused `m/n/k` extents) |
 | decomposed drains | both: L0C->GM (aligned, direct) and L0C->UB (epilogue/boundary) |
 | verbatim buffer-form accumulator | green (automatic loop-carried rewrite) |
 | L0C → UB + vector epilogue | green (f16/bf16, multiply epilogue) |
@@ -85,8 +85,9 @@ Rough edges:
   buffer; the loop itself is written with `tile_pool(stages=2)`.
 - `tile_load_l1` takes tile-grid indices (`[pid_m, k // BK]`); the doc's
   `[pid_m * BM, k]` element form needs a strided view with traversal 1.
-- Boundary shapes work in the decomposed path only; the fused
-  `tile_cube_launch` has no view extents and remains aligned-only.
+- Boundary shapes work in both paths: the decomposed path pads `tile_load_l1`,
+  the fused path takes optional `m_size`/`n_size`/`k_size` extents (0 =
+  unbounded) and clamps both the nd2nz source and the Fixpipe destination.
 - Tile buffers are flattened to 1-D memrefs internally; subviews are lowered
   back to 2-D views, which is invisible to users but constrains future tiling.
 - Debug builds: a plain `ninja` fails on CANN's new BMU dialect; use
@@ -208,8 +209,8 @@ Double-buffered L1 (2 stages) is expressed as
 3. Compiler-side K-loop pipelining (`tle.pipe`): a manual one-block-ahead
    prefetch is wrong without sync, and explicit `set_flag`/`wait_flag` around
    it faults against the auto-inserted sync.  The flag builders are fixed.
-4. Fused-path boundary support: the fused op has no M/N/K extents; it would
-   need extents plus a partial-tile Fixpipe destination.
+4. Fused-path boundary support: done (optional `m_size`/`n_size`/`k_size`;
+   clamped nd2nz source and Fixpipe destination).
 5. Build hygiene: finish the BMU integration so a plain `ninja` is green, and
    expose `tv.make_strided_view` for the doc's element-index
    `tile_load_l1(a_view, [pid_m*BM, k], ...)` form.
