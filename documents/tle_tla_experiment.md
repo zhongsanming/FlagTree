@@ -650,3 +650,25 @@ multiple Cube ops.
 - Follow-up: add the BMU dialect (tablegen + libraries) to the FlagTree
   `AscendNPU-IR` integration, or sync only the missing BMU generated headers
   without the config header.
+
+
+## K > BK investigation (2026-12-09)
+
+Three approaches were tried for K accumulation; none is usable yet:
+
+1. **Static unroll + `init=false`** (constant): `NormalizeMatmul` lowers the
+   accumulate into `hivm.hir.vadd`, so the kernel is classified MIX and the VF
+   outliner produces an AIV function with a `ptr<2>`/`ptr<5>` call mismatch.
+   The first iteration's MMAD is also DCE'd when `skip_fixpipe` leaves its
+   result unused.
+2. **Runtime `scf.for` + dynamic `init` operand**: compiles without `vadd`, but
+   K=128 gives a wrong result (the accumulation is not applied) and K=512
+   faults on device (aicore / L1-MTE). Likely loop-carried L0C and L1 WAR
+   synchronization is missing/incorrect.
+3. **Whole-K tile (`BK = K`)**: the template computes only part of K, so the
+   result is wrong and the error grows with K.
+
+Conclusion: K>BK needs a Cube-only L0C accumulate path (avoid the `vadd`
+decomposition) plus correct loop-carried L1/L0C synchronization.  Parked; the
+working configuration remains BK=64 with K=BK (multi-block M/N), which passes
+and is benchmarked.  The init-operand/runtime-loop experiments were reverted.
