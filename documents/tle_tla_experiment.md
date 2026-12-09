@@ -1144,3 +1144,19 @@ Verified (`matmul_fused_boundary.py`):
 
 All existing regressions (fused GM/UB, fused K loop, decomposed, doc form,
 transposes, geometry sweep) stay green.
+
+
+## Element-index TensorView: make_strided_view (2026-12-09)
+
+Bound `tv.make_strided_view` and exposed `tle.make_strided_view(ptr, shape,
+strides, tile=..., traversal=...)` in the TLE frontend.  With `traversal=(1,1)`
+the view is indexed by element coordinates instead of tile coordinates, so the
+document's load form works verbatim:
+
+    a_view = tle.make_strided_view(A, (M, K), (K, 1), tile=(BM, BK),
+                                   traversal=(1, 1))
+    tile_load_l1(a_view, [pid_m * BM, k], out=sa)
+
+`matmul_element_index.py` (K loop, 2-stage pool, UB drain) is correct for
+`SZ=128 K=512` and for boundary `SZ=130 K=130` (the valid-length logic uses the
+element index directly).  All regressions stay green.

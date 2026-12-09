@@ -81,6 +81,14 @@ void init_tle_tensorview_ir(py::module &&m) {
                  self.getBuilder(), self.getLastLoc(), view, tile,
                  parseTvPadding(padding));
            })
+      .def("create_strided_view",
+           [](TritonOpBuilder &self, Value view, std::vector<int64_t> tile,
+              std::vector<int64_t> traversal, std::string padding) -> Value {
+             ensureTvDialect(self.getBuilder().getContext());
+             return mlir::triton::tv::createStridedView(
+                 self.getBuilder(), self.getLastLoc(), view, tile, traversal,
+                 parseTvPadding(padding));
+           })
       .def("create_tile_load",
            [](TritonOpBuilder &self, Value view, std::vector<Value> index,
               Type resultTy, Attribute space) -> Value {

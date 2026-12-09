@@ -691,6 +691,33 @@ def make_tensor_view(ptr, shape, strides=None, tile=None, padding_value="zero",
                        "partition" if tile else None, tile, base_handle=base)
 
 
+@builtin
+def make_strided_view(ptr, shape, strides=None, tile=None, traversal=None,
+                      padding_value="zero", _semantic=None):
+    """Create a TensorView with an explicit traversal stride.
+
+    ``traversal`` is the element step taken per index entry.  Use
+    ``[1] * rank`` to index tiles by element coordinates, e.g. the document's
+    ``tile_load_l1(a_view, [pid_m * BM, k], out=sa)`` form.
+    """
+    if not tile:
+        raise ValueError("make_strided_view requires `tile`")
+    shape = [_unwrap_if_constexpr(s) for s in shape]
+    if strides is None:
+        strides = _row_major_strides(shape, _semantic)
+    strides = [_unwrap_if_constexpr(s) for s in strides]
+    base = _semantic.builder.create_tensor_view(
+        ptr.handle, [_semantic.to_tensor(s).handle for s in shape],
+        [_semantic.to_tensor(s).handle for s in strides])
+    tile = [_unwrap_if_constexpr(t) for t in tile]
+    traversal = ([_unwrap_if_constexpr(t) for t in traversal]
+                 if traversal is not None else [1] * len(tile))
+    handle = _semantic.builder.create_strided_view(base, tile, traversal,
+                                                   padding_value)
+    return tensor_view(handle, ptr.dtype.element_ty, len(shape), "strided",
+                       tile, base_handle=base)
+
+
 def _ensure_partition(view, shape, _semantic):
     if shape is None:
         if not view.tile:
@@ -724,6 +751,7 @@ __all__.extend([
     "tensor_view",
     "tensor_view_type",
     "make_tensor_view",
+    "make_strided_view",
     "tile_load",
     "tile_store",
 ])

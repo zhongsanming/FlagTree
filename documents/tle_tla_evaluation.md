@@ -16,6 +16,7 @@
 | boundary (non-multiple) shapes | green in both paths (padded L1; fused `m/n/k` extents) |
 | decomposed drains | both: L0C->GM (aligned, direct) and L0C->UB (epilogue/boundary) |
 | verbatim buffer-form accumulator | green (automatic loop-carried rewrite) |
+| element-index TensorView (`make_strided_view`) | green (doc's `[pid_m*BM, k]` load form) |
 | L0C → UB + vector epilogue | green (f16/bf16, multiply epilogue) |
 | Richer vector epilogue (scale+bias+ReLU) | green |
 | FP4 quantization epilogue | blocked: no Ascend FP4 intrinsics in this tree |
@@ -83,8 +84,9 @@ Rough edges:
   ordering token.
 - The first K block is peeled so the accumulator handle starts from the L0C
   buffer; the loop itself is written with `tile_pool(stages=2)`.
-- `tile_load_l1` takes tile-grid indices (`[pid_m, k // BK]`); the doc's
-  `[pid_m * BM, k]` element form needs a strided view with traversal 1.
+- `tile_load_l1` accepts either tile-grid indices (`[pid_m, k // BK]`) or
+  element indices via `make_strided_view(..., traversal=(1, 1))`, which
+  matches the document's `[pid_m * BM, k]` form.
 - Boundary shapes work in both paths: the decomposed path pads `tile_load_l1`,
   the fused path takes optional `m_size`/`n_size`/`k_size` extents (0 =
   unbounded) and clamps both the nd2nz source and the Fixpipe destination.
@@ -211,6 +213,4 @@ Double-buffered L1 (2 stages) is expressed as
    it faults against the auto-inserted sync.  The flag builders are fixed.
 4. Fused-path boundary support: done (optional `m_size`/`n_size`/`k_size`;
    clamped nd2nz source and Fixpipe destination).
-5. Build hygiene: finish the BMU integration so a plain `ninja` is green, and
-   expose `tv.make_strided_view` for the doc's element-index
-   `tile_load_l1(a_view, [pid_m*BM, k], ...)` form.
+5. Build hygiene: finish the BMU integration so a plain `ninja` is green.
