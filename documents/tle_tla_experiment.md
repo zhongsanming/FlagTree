@@ -817,3 +817,22 @@ Double-buffer experiment:
 Next: teach `TileCubeLaunchToHIVM` to accept subview stage operands (or lower
 subviews before the TV pass), then retry the doc's K loop; then expose the
 decomposed `tile_load_l1`/`tile_mmad`/`tile_fixpipe` API.
+
+
+## Double-buffer diagnostic: failure is in CommonIRToHIVM (2026-12-09)
+
+Added entry/exit prints to `TileCubeLaunchToHIVM` and re-ran the 2-stage L1
+pool test:
+
+- `[TLE-CUBE] try` once, then `[TLE-CUBE] remaining=0` -> the Cube pattern
+  **does** match and lowers `tile.cube_launch` with `tile.subview` stage
+  operands.
+- The pipeline still fails, but in the subsequent `CommonIRToHIVM` pass
+  (before `TritonToLinalg`), not in the Cube lowering: the `tile.subview`
+  stage buffers (dynamic offsets) are converted to `memref.subview`, and the
+  flat/fractal `memref.reinterpret_cast` + `to_tensor` chain built over them
+  does not lower cleanly.
+
+Next: make the subview-based L1 stages lower cleanly in `CommonIRToHIVM`
+(e.g. fold the `unrealized_cast`/reinterpret chain over `memref.subview`, or
+lower `tile.subview` before the TensorView pass), then retry the doc's K loop.
