@@ -9,6 +9,7 @@
 | multi-block M/N (offsets + leading dims) | green (`128x128x64`, 2x2 grid; `256x256x512`) |
 | K > BK accumulation | green: 2-stage L1 pool + runtime `clear_accum` (K up to 1024) |
 | decomposed API (`tile_pool`/`tile_load_l1`/`tile_mmad`/`tile_fixpipe`) | green: K loop, UB drain, f16/bf16 |
+| tile geometry (`BM/BN` 32-128, `BK` 64-256) | green after the NZ block-order fix |
 | L0C → UB + vector epilogue | green (f16/bf16, multiply epilogue) |
 | Richer vector epilogue (scale+bias+ReLU) | green |
 | FP4 quantization epilogue | blocked: no Ascend FP4 intrinsics in this tree |
@@ -138,10 +139,11 @@ is blocked by the K-accumulation issue.
 ## Robustness limits
 
 - bf16 works (`maxdiff 0.09`).
-- Only `BM=BN=BK=64` is correct for the multi-block geometry: 32/128 M/N
-  tiles with BK=64 give wrong results, and BK=128/256 are wrong in **both** the
-  fused and decomposed paths, so this is a shared `nd2nz`/fractal-geometry
-  constraint rather than a decomposition artifact.
+- Tile geometry is general after the NZ block-order fix: `BM/BN` 32-128
+  (square and non-square) and `BK` 64/128/256 are correct in both the fused and
+  decomposed paths.  The earlier failures came from assuming
+  `[M/16, N/16, 16, 16]` block order; NZ is `[N/16, M/16, 16, 16]`, which is
+  byte-identical only for square tiles.
 - `transpose_a`/`transpose_b` are not implemented in the geometry yet.
 
 ## K > BK accumulation (resolved)

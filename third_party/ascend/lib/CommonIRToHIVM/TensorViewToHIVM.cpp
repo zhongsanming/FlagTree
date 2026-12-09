@@ -749,8 +749,9 @@ static Value tvFractalMemRef(Value flatMem, int64_t rows, int64_t cols,
     return Value();
   auto mt = cast<MemRefType>(flatMem.getType());
   auto *ctx = rewriter.getContext();
-  SmallVector<int64_t> shape{rows / blk, cols / blk, blk, blk};
-  SmallVector<int64_t> strides{(cols / blk) * blk * blk, blk * blk, blk, 1};
+  // NZ stores the column blocks outermost: [N/16, M/16, 16, 16].
+  SmallVector<int64_t> shape{cols / blk, rows / blk, blk, blk};
+  SmallVector<int64_t> strides{(rows / blk) * blk * blk, blk * blk, blk, 1};
   auto layout = StridedLayoutAttr::get(ctx, /*offset=*/0, strides);
   auto viewTy = MemRefType::get(shape, mt.getElementType(), layout,
                                 mt.getMemorySpace());
@@ -1018,8 +1019,9 @@ struct TileCubeLaunchToHIVM : OpRewritePattern<tile::CubeLaunchOp> {
       if (rows % blk || cols % blk)
         return Value();
       auto mt = cast<MemRefType>(flatMem.getType());
-      SmallVector<int64_t> shape{rows / blk, cols / blk, blk, blk};
-      SmallVector<int64_t> strides{(cols / blk) * blk * blk, blk * blk, blk,
+      // NZ stores the column blocks outermost: [N/16, M/16, 16, 16].
+      SmallVector<int64_t> shape{cols / blk, rows / blk, blk, blk};
+      SmallVector<int64_t> strides{(rows / blk) * blk * blk, blk * blk, blk,
                                    1};
       auto layout = StridedLayoutAttr::get(ctx, /*offset=*/0, strides);
       auto viewTy =
