@@ -61,11 +61,12 @@ DTYPES = {"f16": torch.float16, "bf16": torch.bfloat16}
 
 SZ = int(os.environ.get("SZ", "128"))
 TILE = int(os.environ.get("TILE", "64"))
+BK = int(os.environ.get("BKZ", str(TILE)))
 K = int(os.environ.get("KZ", "128"))
 DTYPE = os.environ.get("DTYPE", "f16")
 dtype = DTYPES[DTYPE]
 M = N = SZ
-BM = BN = BK = TILE
+BM = BN = TILE
 A = torch.randn((M, K), dtype=dtype, device="npu")
 B = torch.randn((K, N), dtype=dtype, device="npu")
 C = torch.empty((M, N), dtype=dtype, device="npu")

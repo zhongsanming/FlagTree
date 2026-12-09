@@ -138,8 +138,10 @@ is blocked by the K-accumulation issue.
 ## Robustness limits
 
 - bf16 works (`maxdiff 0.09`).
-- Only `BM=BN=64, BK=64` is correct for the multi-block geometry; 32/128 M/N
-  tiles with BK=64 give wrong results.
+- Only `BM=BN=BK=64` is correct for the multi-block geometry: 32/128 M/N
+  tiles with BK=64 give wrong results, and BK=128/256 are wrong in **both** the
+  fused and decomposed paths, so this is a shared `nd2nz`/fractal-geometry
+  constraint rather than a decomposition artifact.
 - `transpose_a`/`transpose_b` are not implemented in the geometry yet.
 
 ## K > BK accumulation (resolved)

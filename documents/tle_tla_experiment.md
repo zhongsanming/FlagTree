@@ -933,3 +933,13 @@ NPU):
 The decomposed form is ~11% slower: the loop is serialized and each iteration
 re-materializes the L1 stage subview (no cross-iteration software pipelining).
 That is the next optimization target, not a correctness issue.
+
+
+## K-tile sweep on the decomposed API (2026-12-09)
+
+`BKZ` makes the K-tile size independent of the M/N tile in both test drivers.
+`BK=128/256` are numerically wrong in **both** the fused and the decomposed
+paths (`SZ=128 K=512`, maxdiff ~200), while `BK=64` is correct.  The fused and
+decomposed timings move together (BK=64: 28.7 vs 26.1 us; BK=256: 35.2 vs
+28.3 us), so the K-tile limit comes from the shared `nd2nz`/fractal geometry,
+not from the decomposition.  Keep `BK=64` for now.

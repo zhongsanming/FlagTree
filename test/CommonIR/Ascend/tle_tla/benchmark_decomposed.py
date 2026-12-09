@@ -113,9 +113,10 @@ def bench(launch, iters=50):
 SZ = int(os.environ.get("SZ", "512"))
 KZ = int(os.environ.get("KZ", "512"))
 TILE = int(os.environ.get("TILE", "64"))
+BK = int(os.environ.get("BKZ", str(TILE)))
 M = N = SZ
 K = KZ
-BM = BN = BK = TILE
+BM = BN = TILE
 A = torch.randn((M, K), dtype=torch.float16, device="npu")
 B = torch.randn((K, N), dtype=torch.float16, device="npu")
 C0 = torch.empty((M, N), dtype=torch.float16, device="npu")
