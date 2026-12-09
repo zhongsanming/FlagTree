@@ -317,30 +317,27 @@ def tile_gm_offset(base, indices: List[tl.tensor], strides: List[tl.tensor], bui
     return tl.tensor(handle, base.type)
 
 
-def tile_cube_launch(a: buffer, b: buffer, acc: buffer, stage_a: buffer, stage_b: buffer, dst, transpose_a: bool,
-                     transpose_b: bool, init: bool, mma: str, builder: ir.builder):
-    """Launch Cube work using tile.cube_launch."""
-    for name, value in [
-        ("acc", acc),
-        ("stage_a", stage_a),
-        ("stage_b", stage_b),
-    ]:
+def tile_cube_launch(a: buffer, b: buffer, acc: buffer, stage_a: buffer,
+                     stage_b: buffer, dst, transpose_a: bool,
+                     transpose_b: bool, init: bool, mma: str,
+                     a_offset, b_offset, c_offset, lda, ldb, ldc,
+                     skip_fixpipe: bool, builder: ir.builder):
+    """Launch fused Cube work using tile.cube_launch."""
+    for name, value in [("acc", acc), ("stage_a", stage_a), ("stage_b", stage_b)]:
         if not isinstance(value, buffer):
             raise TypeError(f"{name} must be a buffer")
-    # Fused semantics: a/b are GM inputs and dst is the GM output.
     for name, value in [("a", a), ("b", b), ("dst", dst)]:
         if not hasattr(value, "handle"):
             raise TypeError(f"{name} must be a tensor or buffer")
+
+    def as_index(value):
+        return scalar_constant(value, tl.int32, builder).handle
+
     builder.create_tile_cube_launch(
-        a.handle,
-        b.handle,
-        acc.handle,
-        stage_a.handle,
-        stage_b.handle,
-        dst.handle,
-        bool(transpose_a),
-        bool(transpose_b),
-        bool(init),
+        a.handle, b.handle, acc.handle, stage_a.handle, stage_b.handle,
+        dst.handle, as_index(a_offset), as_index(b_offset), as_index(c_offset),
+        as_index(lda), as_index(ldb), as_index(ldc), bool(transpose_a),
+        bool(transpose_b), bool(init), bool(skip_fixpipe),
         str(mma) if mma is not None else "",
     )
 

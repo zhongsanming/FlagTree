@@ -599,3 +599,37 @@ Pushed branches with the same name `tle-tla-principle`:
 - `zhongsanming/FlagTree-AscendNPU-IR` (`b569e506c` + brace fix)
 - `zhongsanming/flir` (`7b70e45`)
 - `zhongsanming/FlagTree` (this experiment log + patch snapshot)
+
+
+## Geometry: offsets, leading dims, and benchmark (2026-12-09)
+
+`tile_cube_launch` now carries:
+
+- `a_offset`/`b_offset`/`c_offset` (element offsets into the GM buffers),
+- `lda`/`ldb`/`ldc` (GM leading dimensions / row strides),
+- `skip_fixpipe` (leave the result in L0C for K accumulation).
+
+The lowering builds 2-D GM views with runtime offset/stride for `nd2nz` and
+Fixpipe.  A multi-block matmul passes:
+
+```
+M=N=128, K=64, tile 64, grid 2x2   allclose True (maxdiff 0.0078125)
+```
+
+Benchmark (M=N=512, K=64, tile 64, 8x8 grid, custom compiler):
+
+```
+fused   29.9 us   1.121 TFLOPS
+vendor  27.7 us   1.210 TFLOPS   (tl.dot baseline)
+ratio   fused/vendor = 1.079
+```
+
+Both have the same numerical maxdiff (0.01514 vs fp32 ref).
+
+Known limitation: K > BK (K-loop accumulation) is not working yet.  Two
+issues: (1) a compute-only MMAD (`skip_fixpipe`) with an unused result is
+dead-code-eliminated, so the next iteration reads `acc` before any write;
+(2) two MMADs in one kernel trip a BiShengSIMD operand-space mismatch
+(`ptr<2>` vs `ptr<5>`).  Follow-up: give the MMAD explicit memory effects (or
+chain the accumulator SSA value) and revisit the core-type/split handling for
+multiple Cube ops.

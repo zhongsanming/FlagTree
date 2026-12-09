@@ -1,15 +1,11 @@
-"""Fused TLE Cube matmul: nd2nz GM->L1, MMAD, Fixpipe L0C->GM.
+"""Fused TLE Cube matmul: multi-block grid + K-loop.
 
-This exercises the fused `tile_cube_launch` semantics:
-  a/b = GM inputs, stage_a/stage_b = L1 buffers, acc = L0C, dst = GM output.
+Semantics: a/b = GM inputs, stage_a/stage_b = L1, acc = L0C, dst = GM output.
+Each K iteration issues nd2nz GM->L1 and an MMAD; only the last iteration
+drains L0C->GM (skip_fixpipe on earlier iterations).
 
-Run with the stock CANN device compiler:
-
-    TRITON_ASCEND_BISHENGIR=system python matmul_fused_cube.py
-
-The bundled (custom) bishengir build currently miscompiles this kernel into a
-`set_mte2_nz_para` scalar-instruction fault, while the stock CANN compiler
-produces correct results (`allclose True` for 64/128/256).
+Run with the custom (rebased) compiler:
+    SZ=128 TILE=64 python matmul_fused_cube.py
 """
 
 import os
@@ -28,28 +24,37 @@ from triton.experimental.tle.language.dsa import (
 
 
 @triton.jit
-def mmad_kernel(A, B, C, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr,
-                BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
-                AS_L1: tl.constexpr, AS_L0C: tl.constexpr):
-    # Address spaces are passed as constexpr args: the Triton JIT re-creates
-    # the module-level address-space objects between compile and launch, which
-    # trips its "global changed" check if they are referenced directly.
+def matmul_kernel(A, B, C, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr,
+                  BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
+                  AS_L1: tl.constexpr, AS_L0C: tl.constexpr):
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
     a_l1 = tile_alloc([BM, BK], A.dtype.element_ty, AS_L1)
     b_l1 = tile_alloc([BK, BN], B.dtype.element_ty, AS_L1)
     acc = tile_alloc([BM, BN], tl.float32, AS_L0C)
-    tile_cube_launch(A, B, acc, a_l1, b_l1, C,
-                     transpose_a=False, transpose_b=False,
-                     init=True, mma="")
+    for k in tl.static_range(0, K, BK):
+        a_off = pid_m * BM * K + k * BK
+        b_off = k * BK * N + pid_n * BN
+        c_off = pid_m * BM * N + pid_n * BN
+        tile_cube_launch(A, B, acc, a_l1, b_l1, C,
+                         transpose_a=False, transpose_b=False,
+                         init=(k == 0),
+                         a_offset=a_off, b_offset=b_off, c_offset=c_off,
+                         lda=K, ldb=N, ldc=N,
+                         skip_fixpipe=(k + BK < K))
     tile_cube_wait()
 
 
 SZ = int(os.environ.get("SZ", "128"))
-M = N = K = SZ
-BM = BN = BK = SZ
+TILE = int(os.environ.get("TILE", "64"))
+KZ = int(os.environ.get("KZ", str(TILE)))
+M = N = SZ
+K = KZ
+BM = BN = BK = TILE
 A = torch.randn((M, K), dtype=torch.float16, device="npu")
 B = torch.randn((K, N), dtype=torch.float16, device="npu")
 C = torch.empty((M, N), dtype=torch.float16, device="npu")
-mmad_kernel[(1,)](A, B, C, M, N, K, BM, BN, BK, L1, L0C)
+matmul_kernel[(M // BM, N // BN)](A, B, C, M, N, K, BM, BN, BK, L1, L0C)
 torch.npu.synchronize()
 ref = (A.float() @ B.float()).to(torch.float16)
 print("maxdiff", (C.float() - ref.float()).abs().max().item())

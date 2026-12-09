@@ -760,17 +760,21 @@ struct TileCubeLaunchToHIVM : OpRewritePattern<tile::CubeLaunchOp> {
       return rewriter.create<memref::ReinterpretCastOp>(
           loc, viewTy, flatMem, 0, shape, strides);
     };
-    // 2-D contiguous view of a single GM tile.
-    auto gmTile2D = [&](Value mem, int64_t rows, int64_t cols) -> Value {
+    // 2-D view of a GM tile with a runtime element offset and leading dim.
+    auto gmTile2D = [&](Value mem, int64_t rows, int64_t cols,
+                        Value offset, Value ld) -> Value {
       auto mt = cast<MemRefType>(mem.getType());
-      SmallVector<int64_t> shape{rows, cols};
-      SmallVector<int64_t> strides{cols, 1};
-      auto layout = StridedLayoutAttr::get(ctx, /*offset=*/0, strides);
-      auto viewTy =
-          MemRefType::get(shape, mt.getElementType(), layout,
-                          mt.getMemorySpace());
+      auto layout = StridedLayoutAttr::get(
+          ctx, ShapedType::kDynamic,
+          ArrayRef<int64_t>{ShapedType::kDynamic, 1});
+      auto viewTy = MemRefType::get({rows, cols}, mt.getElementType(), layout,
+                                    mt.getMemorySpace());
+      SmallVector<OpFoldResult> sizes{rewriter.getIndexAttr(rows),
+                                      rewriter.getIndexAttr(cols)};
+      SmallVector<OpFoldResult> strides{OpFoldResult(ld),
+                                        rewriter.getIndexAttr(1)};
       return rewriter.create<memref::ReinterpretCastOp>(
-          loc, viewTy, mem, 0, shape, strides);
+          loc, viewTy, mem, OpFoldResult(offset), sizes, strides);
     };
     auto asTensor = [&](Value mem, bool writable) -> Value {
       auto mt = cast<MemRefType>(mem.getType());
@@ -784,8 +788,8 @@ struct TileCubeLaunchToHIVM : OpRewritePattern<tile::CubeLaunchOp> {
     Value c4D = fractalMem(flat(acc), M, N);
     if (!sa4D || !sb4D || !c4D)
       return rewriter.notifyMatchFailure(op, "MMAD tile not fractal-aligned");
-    Value aSrc2D = gmTile2D(a, M, K);
-    Value bSrc2D = gmTile2D(b, K, N);
+    Value aSrc2D = gmTile2D(a, M, K, op.getAOffset(), op.getLda());
+    Value bSrc2D = gmTile2D(b, K, N, op.getBOffset(), op.getLdb());
 
     // Cube-side ND->NZ transfer into L1 (PIPE_MTE2), no UB staging.
     // The nd2nz template signature is (2-D GM src, 4-D NZ L1 dst).
@@ -811,29 +815,25 @@ struct TileCubeLaunchToHIVM : OpRewritePattern<tile::CubeLaunchOp> {
         /*enable_HF32=*/UnitAttr{}, /*enable_I4=*/UnitAttr{});
     mmad->setAttr("already_set_real_mkn", rewriter.getUnitAttr());
 
-    // Drain L0C directly into the GM output (no UB intermediate).
+    // Drain L0C directly into the GM output unless accumulating over K.
     auto dTy = dyn_cast<MemRefType>(dst.getType());
     if (!dTy)
       return rewriter.notifyMatchFailure(op, "Fixpipe dst must be a memref");
-    SmallVector<int64_t> dshape{M, N};
-    SmallVector<int64_t> dstrides{N, 1};
-    auto dstLayout = StridedLayoutAttr::get(ctx, /*offset=*/0, dstrides);
-    auto dstViewTy = MemRefType::get(dshape, dTy.getElementType(), dstLayout,
-                                     dTy.getMemorySpace());
-    Value dstView = rewriter.create<memref::ReinterpretCastOp>(
-        loc, dstViewTy, dst, 0, dshape, dstrides);
+    if (!op.getSkipFixpipe().has_value()) {
+      Value dstView = gmTile2D(dst, M, N, op.getCOffset(), op.getLdc());
 
-    auto preQuant = hivm::FixpipePreQuantMode::NO_QUANT;
-    if (dTy.getElementType().isF16())
-      preQuant = hivm::FixpipePreQuantMode::F322F16;
-    else if (dTy.getElementType().isBF16())
-      preQuant = hivm::FixpipePreQuantMode::F322BF16;
-    rewriter.create<hivm::FixpipeOp>(
-        loc, TypeRange{}, mmad.getResult(0), dstView,
-        hivm::FixpipeDMAModeAttr::get(ctx, hivm::FixpipeDMAMode::NZ2ND),
-        hivm::FixpipeDualDstModeAttr(), hivm::FixpipeSubBlockAttr(),
-        hivm::FixpipePreQuantModeAttr::get(ctx, preQuant),
-        hivm::FixpipePreReluModeAttr(), BoolAttr(), BoolAttr(), Value{});
+      auto preQuant = hivm::FixpipePreQuantMode::NO_QUANT;
+      if (dTy.getElementType().isF16())
+        preQuant = hivm::FixpipePreQuantMode::F322F16;
+      else if (dTy.getElementType().isBF16())
+        preQuant = hivm::FixpipePreQuantMode::F322BF16;
+      rewriter.create<hivm::FixpipeOp>(
+          loc, TypeRange{}, mmad.getResult(0), dstView,
+          hivm::FixpipeDMAModeAttr::get(ctx, hivm::FixpipeDMAMode::NZ2ND),
+          hivm::FixpipeDualDstModeAttr(), hivm::FixpipeSubBlockAttr(),
+          hivm::FixpipePreQuantModeAttr::get(ctx, preQuant),
+          hivm::FixpipePreReluModeAttr(), BoolAttr(), BoolAttr(), Value{});
+    }
 
     (void)elemA;
     (void)elemC;

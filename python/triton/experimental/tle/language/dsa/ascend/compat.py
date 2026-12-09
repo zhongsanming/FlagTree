@@ -437,16 +437,33 @@ def tile_gm_offset(base, indices, strides, _semantic=None, _generator=None) -> t
 
 
 @builtin
-def tile_cube_launch(a: buffer, b: buffer, acc: buffer, stage_a: buffer, stage_b: buffer, dst,
-                     transpose_a: bool = False, transpose_b: bool = False, init: bool = False, mma: str = "",
+def tile_cube_launch(a, b, acc, stage_a, stage_b, dst,
+                     transpose_a: bool = False, transpose_b: bool = False,
+                     init: bool = False, mma: str = "",
+                     a_offset=0, b_offset=0, c_offset=0,
+                     lda=None, ldb=None, ldc=None, skip_fixpipe: bool = False,
                      _semantic=None, _generator=None):
-    """Launch a Cube matmul using CommonIR tile.cube_launch."""
+    """Launch a fused Cube matmul using CommonIR tile.cube_launch.
+
+    a/b are GM inputs, stage_a/stage_b are L1 buffers, acc is L0C and dst is
+    the GM output.  offsets/lds address an arbitrary tile; skip_fixpipe leaves
+    the result in L0C (for K-loop accumulation).
+    """
     transpose_a = _unwrap_if_constexpr(transpose_a)
     transpose_b = _unwrap_if_constexpr(transpose_b)
     init = _unwrap_if_constexpr(init)
     mma = _unwrap_if_constexpr(mma)
-    tle_semantic.tile_cube_launch(a, b, acc, stage_a, stage_b, dst, transpose_a, transpose_b, init, mma,
-                                  _semantic.builder)
+    skip_fixpipe = _unwrap_if_constexpr(skip_fixpipe)
+    if lda is None:
+        lda = stage_a.shape[1]
+    if ldb is None:
+        ldb = stage_b.shape[1]
+    if ldc is None:
+        ldc = acc.shape[1]
+    tle_semantic.tile_cube_launch(a, b, acc, stage_a, stage_b, dst,
+                                  transpose_a, transpose_b, init, mma,
+                                  a_offset, b_offset, c_offset, lda, ldb, ldc,
+                                  skip_fixpipe, _semantic.builder)
 
 
 @builtin

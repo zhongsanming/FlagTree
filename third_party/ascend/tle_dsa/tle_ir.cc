@@ -600,15 +600,27 @@ void init_tle_dsa_ir(py::module &&m) {
       // no token result, so the matching wait is emitted as a standalone op.
       .def("create_tile_cube_launch",
            [](TritonOpBuilder &self, Value &a, Value &b, Value &acc,
-              Value &stageA, Value &stageB, Value &dst, bool transposeA,
-              bool transposeB, bool init, std::string mma) -> void {
+              Value &stageA, Value &stageB, Value &dst, Value &aOffset,
+              Value &bOffset, Value &cOffset, Value &lda, Value &ldb,
+              Value &ldc, bool transposeA, bool transposeB, bool init,
+              bool skipFixpipe, std::string mma) -> void {
              auto &builder = self.getBuilder();
              auto unitAttr = builder.getUnitAttr();
+             auto indexType = builder.getIndexType();
+             auto toIndex = [&](Value v) -> Value {
+               if (v.getType() == indexType)
+                 return v;
+               return builder.create<arith::IndexCastOp>(
+                   builder.getUnknownLoc(), indexType, v);
+             };
              self.create<mlir::triton::tile::CubeLaunchOp>(
-                 a, b, acc, stageA, stageB, dst,
+                 a, b, acc, stageA, stageB, dst, toIndex(aOffset),
+                 toIndex(bOffset), toIndex(cOffset), toIndex(lda), toIndex(ldb),
+                 toIndex(ldc),
                  transposeA ? unitAttr : mlir::UnitAttr(),
                  transposeB ? unitAttr : mlir::UnitAttr(),
                  init ? unitAttr : mlir::UnitAttr(),
+                 skipFixpipe ? unitAttr : mlir::UnitAttr(),
                  mma.empty() ? mlir::StringAttr() : builder.getStringAttr(mma),
                  /*comment=*/mlir::StringAttr());
            })
