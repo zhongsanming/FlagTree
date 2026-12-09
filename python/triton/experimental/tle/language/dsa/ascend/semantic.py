@@ -348,6 +348,49 @@ def tile_cube_wait(builder: ir.builder):
     builder.create_tile_cube_wait()
 
 
+def _tle_as_index(value, builder):
+    return scalar_constant(value, tl.int32, builder).handle
+
+
+def tile_load_l1(src, index, dst, builder):
+    """Stage one TensorView tile into an L1 buffer through tile.load_l1."""
+    index_handles, tile = _prepare_tv_indices(src, index, builder)
+    assert [int(t) for t in tile] == [int(s) for s in dst.shape], \
+        f"load_l1 tile {tile} does not match buffer {dst.shape}"
+    builder.create_tile_load_l1(src.handle, index_handles, dst.handle)
+
+
+def tile_mmad(stage_a, stage_b, acc, clear_accum, real_m, real_k, real_n,
+              transpose_a, transpose_b, builder):
+    """Accumulate one L1 x L1 product into L0C through tile.mmad."""
+    for name, value in [("stage_a", stage_a), ("stage_b", stage_b)]:
+        if not isinstance(value, buffer):
+            raise TypeError(f"{name} must be a buffer")
+    if not isinstance(acc, (buffer, tl.tensor)):
+        raise TypeError("acc must be a buffer or an accumulator tensor")
+    handle = builder.create_tile_mmad(
+        stage_a.handle, stage_b.handle, acc.handle,
+        scalar_constant(clear_accum, tl.int1, builder).handle,
+        _tle_as_index(real_m, builder), _tle_as_index(real_k, builder),
+        _tle_as_index(real_n, builder), bool(transpose_a), bool(transpose_b))
+    if isinstance(acc, tl.tensor):
+        result_ty = acc.type
+    else:
+        frac = [s // 16 for s in acc.shape] + [16, 16]
+        result_ty = tl.block_type(acc.dtype, frac)
+    return tl.tensor(handle, result_ty)
+
+
+def tile_fixpipe(src, dst, dma_mode, c_offset, ldc, builder):
+    """Drain an L0C accumulator into a UB/GM destination through tile.fixpipe."""
+    if not isinstance(dst, buffer):
+        raise TypeError("tile_fixpipe dst must be a buffer")
+    src_handle = src.handle if hasattr(src, "handle") else src
+    builder.create_tile_fixpipe(
+        src_handle, dst.handle, _tle_as_index(c_offset, builder),
+        _tle_as_index(ldc, builder), str(dma_mode) if dma_mode is not None else "")
+
+
 # TensorView tile load/store helpers shared with the TLE TensorView frontend.
 def _convert_index_to_ir(elem, builder):
     elem = tl._unwrap_if_constexpr(elem)

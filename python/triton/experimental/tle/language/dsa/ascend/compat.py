@@ -724,10 +724,115 @@ __all__.extend([
 ])
 
 @builtin
-def tile_fixpipe(src, dst, dma_mode="nz2nd", _semantic=None):
-    """Copy an L0C buffer to UB/other space through hivm.hir.fixpipe."""
-    _semantic.builder.create_tile_fixpipe(src.handle, dst.handle,
-                                          str(_unwrap_if_constexpr(dma_mode)))
+def tile_fixpipe(src, dst, dma_mode="nz2nd", c_offset=0, ldc=None,
+                 _semantic=None):
+    """Drain an L0C accumulator into a UB tile or a GM output.
+
+    ``src`` is the L0C buffer or a tile_mmad result; ``dst`` is a UB tile (the
+    vector-epilogue route) or a GM buffer addressed by ``c_offset``/``ldc``.
+    """
+    dma_mode = _unwrap_if_constexpr(dma_mode)
+    c_offset = _unwrap_if_constexpr(c_offset)
+    if ldc is None:
+        ldc = dst.shape[1]
+    ldc = _unwrap_if_constexpr(ldc)
+    tle_semantic.tile_fixpipe(src, dst, dma_mode, c_offset, ldc,
+                              _semantic.builder)
 
 
-__all__.append("tile_fixpipe")
+class _TilePoolStage:
+    __triton_compile_time_value__ = True
+
+    def __init__(self, pool, index):
+        self.pool = pool
+        self.index = index
+
+    def get(self, i=0):
+        return self.pool._slot(self.index, i)
+
+
+class _TilePool:
+    """Multi-buffered on-chip pool backing the doc-style ``tile_pool`` API."""
+
+    __triton_compile_time_value__ = True
+
+    def __init__(self, semantic, buffers, specs):
+        self.semantic = semantic
+        self.buffers = buffers
+        self.specs = specs
+
+    def stage(self, index):
+        return _TilePoolStage(self, index)
+
+    def _slot(self, index, i):
+        sem = self.semantic
+        shape = self.specs[i]
+        if isinstance(index, constexpr):
+            index = index.value
+        if isinstance(index, int):
+            offset = sem.to_tensor(index * shape[0])
+        else:
+            offset = sem.mul(index, sem.to_tensor(shape[0]), False)
+        offsets = [offset]
+        for _ in shape[1:]:
+            offsets.append(sem.to_tensor(0))
+        return tle_semantic.tile_subview(self.buffers[i], offsets, shape,
+                                         [1] * len(shape), sem.builder)
+
+
+@builtin
+def tile_pool(buffers, stages=2, _semantic=None, _generator=None):
+    """Allocate a multi-buffered pool.
+
+    ``buffers`` is ``[(shape, dtype, mem_space), ...]``; each entry gets
+    ``stages`` slots along its first dimension.  ``pool.stage(k).get(i)``
+    returns the k-th slot of buffer ``i``.
+    """
+    stages = _unwrap_if_constexpr(stages)
+    specs = []
+    bufs = []
+    for spec in buffers:
+        shape, dtype, space = spec
+        shape = [int(_unwrap_if_constexpr(s)) for s in shape]
+        specs.append(shape)
+        pool_shape = [stages * shape[0]] + shape[1:]
+        bufs.append(tile_alloc(pool_shape, dtype, space, _semantic=_semantic))
+    return _TilePool(_semantic, bufs, specs)
+
+
+@builtin
+def tile_load_l1(view, index, out, _semantic=None, _generator=None):
+    """Stage a TensorView tile from GM into an L1 buffer."""
+    tle_semantic.tile_load_l1(view, index, out, _semantic.builder)
+
+
+@builtin
+def tile_mmad(stage_a, stage_b, acc, clear_accum=True, real_m=None,
+              real_k=None, real_n=None, transpose_a=False, transpose_b=False,
+              _semantic=None, _generator=None):
+    """Accumulate one L1 x L1 product into the L0C accumulator.
+
+    ``clear_accum`` is a runtime i1: pass ``clear_accum=(k == 0)`` in a K loop.
+    """
+    clear_accum = _unwrap_if_constexpr(clear_accum)
+    transpose_a = _unwrap_if_constexpr(transpose_a)
+    transpose_b = _unwrap_if_constexpr(transpose_b)
+    if real_m is None:
+        real_m = stage_a.shape[0]
+    if real_k is None:
+        real_k = stage_a.shape[1]
+    if real_n is None:
+        real_n = stage_b.shape[1]
+    return tle_semantic.tile_mmad(stage_a, stage_b, acc, clear_accum,
+                                  _unwrap_if_constexpr(real_m),
+                                  _unwrap_if_constexpr(real_k),
+                                  _unwrap_if_constexpr(real_n),
+                                  transpose_a, transpose_b, _semantic.builder)
+
+
+__all__.extend([
+    "tile_fixpipe",
+    "tile_pool",
+    "tile_load_l1",
+    "tile_mmad",
+])

@@ -693,6 +693,18 @@ static void legalizeCubeLaunchPtrArgs(triton::FuncOp func) {
         argIndices.insert(ba.getArgNumber());
     }
   });
+  // Decomposed stage loads take a TensorView built over the GM base pointer.
+  func.walk([&](tile::LoadL1Op op) {
+    Value v = op.getSrc();
+    if (auto pv = v.getDefiningOp<tv::MakePartitionViewOp>())
+      v = pv.getSource();
+    if (auto mv = v.getDefiningOp<tv::MakeTensorViewOp>())
+      v = mv.getSource();
+    auto ba = dyn_cast<BlockArgument>(v);
+    if (ba && ba.getOwner() == &entry &&
+        isa<triton::PointerType>(ba.getType()))
+      argIndices.insert(ba.getArgNumber());
+  });
   if (argIndices.empty())
     return;
 
@@ -714,6 +726,247 @@ static void legalizeCubeLaunchPtrArgs(triton::FuncOp func) {
 }
 
 namespace {
+// ============================================================================
+// Decomposed Cube pipeline: tile.load_l1 / tile.mmad / tile.fixpipe
+// ============================================================================
+
+static Value tvFlattenMemRef(Value mem, PatternRewriter &rewriter) {
+  auto mt = dyn_cast<MemRefType>(mem.getType());
+  if (!mt || mt.getRank() == 1)
+    return mem;
+  auto flatTy = MemRefType::get({mt.getNumElements()}, mt.getElementType(),
+                                MemRefLayoutAttrInterface{},
+                                mt.getMemorySpace());
+  return rewriter.create<memref::ReinterpretCastOp>(
+      mem.getLoc(), flatTy, mem, 0,
+      ArrayRef<int64_t>{mt.getNumElements()}, ArrayRef<int64_t>{1});
+}
+
+static Value tvFractalMemRef(Value flatMem, int64_t rows, int64_t cols,
+                             PatternRewriter &rewriter) {
+  constexpr int64_t blk = 16;
+  if (rows <= 0 || cols <= 0 || rows % blk || cols % blk)
+    return Value();
+  auto mt = cast<MemRefType>(flatMem.getType());
+  auto *ctx = rewriter.getContext();
+  SmallVector<int64_t> shape{rows / blk, cols / blk, blk, blk};
+  SmallVector<int64_t> strides{(cols / blk) * blk * blk, blk * blk, blk, 1};
+  auto layout = StridedLayoutAttr::get(ctx, /*offset=*/0, strides);
+  auto viewTy = MemRefType::get(shape, mt.getElementType(), layout,
+                                mt.getMemorySpace());
+  return rewriter.create<memref::ReinterpretCastOp>(
+      flatMem.getLoc(), viewTy, flatMem, 0, shape, strides);
+}
+
+static Value tvAsTensor(Value mem, bool writable, PatternRewriter &rewriter) {
+  auto mt = cast<MemRefType>(mem.getType());
+  auto tTy = RankedTensorType::get(mt.getShape(), mt.getElementType());
+  return rewriter.create<bufferization::ToTensorOp>(
+      mem.getLoc(), tTy, mem, /*restrict=*/true, /*writable=*/writable);
+}
+
+static Value tvGmTile2D(Value mem, int64_t rows, int64_t cols, Value offset,
+                        Value ld, PatternRewriter &rewriter) {
+  auto mt = cast<MemRefType>(mem.getType());
+  auto *ctx = rewriter.getContext();
+  auto layout = StridedLayoutAttr::get(
+      ctx, ShapedType::kDynamic,
+      ArrayRef<int64_t>{ShapedType::kDynamic, 1});
+  auto viewTy = MemRefType::get({rows, cols}, mt.getElementType(), layout,
+                                mt.getMemorySpace());
+  SmallVector<OpFoldResult> sizes{rewriter.getIndexAttr(rows),
+                                  rewriter.getIndexAttr(cols)};
+  SmallVector<OpFoldResult> strides{OpFoldResult(ld),
+                                    rewriter.getIndexAttr(1)};
+  return rewriter.create<memref::ReinterpretCastOp>(
+      mem.getLoc(), viewTy, mem, OpFoldResult(offset), sizes, strides);
+}
+
+/// tile.load_l1: GM TensorView tile -> L1 fractal buffer via ND2NZ.
+struct TileLoadL1ToHIVM : OpRewritePattern<tile::LoadL1Op> {
+  using OpRewritePattern<tile::LoadL1Op>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(tile::LoadL1Op op,
+                                PatternRewriter &rewriter) const override {
+    auto dstTy = dyn_cast<tile::BufType>(op.getDst().getType());
+    if (!dstTy)
+      return rewriter.notifyMatchFailure(op,
+                                         "load_l1 dst must be an L1 buffer");
+    auto shape = dstTy.getShape();
+    if (shape.size() != 2)
+      return rewriter.notifyMatchFailure(op,
+                                         "load_l1 expects a rank-2 buffer");
+
+    TensorViewAccessInfo info = traceView(op.getSrc(), rewriter);
+    if (!info.ok || op.getIndices().size() != info.rank() ||
+        info.tile.size() != shape.size())
+      return rewriter.notifyMatchFailure(op, "unsupported load_l1 TensorView");
+    for (unsigned i = 0; i < shape.size(); ++i)
+      if (info.tile[i] != shape[i])
+        return rewriter.notifyMatchFailure(
+            op, "load_l1 tile does not match the destination buffer");
+
+    Location loc = op.getLoc();
+    Value offset = emitViewGeometry(rewriter, loc, info, op.getIndices(),
+                                    /*validLengths=*/nullptr);
+    Value gm = emitViewGmTile(rewriter, loc, info, offset);
+    Value dst = getAsMemRef(op.getDst(), rewriter);
+    Value dst4D = tvFractalMemRef(tvFlattenMemRef(dst, rewriter), shape[0],
+                                  shape[1], rewriter);
+    if (!dst4D)
+      return rewriter.notifyMatchFailure(
+          op, "load_l1 destination is not fractal-aligned");
+    rewriter.create<hivm::ND2NZOp>(loc, TypeRange{}, gm, dst4D,
+                                   rewriter.getUnitAttr());
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
+/// tile.mmad: L1 x L1 fractal product accumulated into L0C.
+struct TileMmadToHIVM : OpRewritePattern<tile::MmadOp> {
+  using OpRewritePattern<tile::MmadOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(tile::MmadOp op,
+                                PatternRewriter &rewriter) const override {
+    auto stageATy = dyn_cast<tile::BufType>(op.getStageA().getType());
+    auto stageBTy = dyn_cast<tile::BufType>(op.getStageB().getType());
+    if (!stageATy || !stageBTy)
+      return rewriter.notifyMatchFailure(op,
+                                         "mmad expects tile.buf staging tiles");
+    auto sA = stageATy.getShape();
+    auto sB = stageBTy.getShape();
+    if (sA.size() != 2 || sB.size() != 2)
+      return rewriter.notifyMatchFailure(op, "mmad expects rank-2 tiles");
+    int64_t M = sA[0], K = sA[1], N = sB[1];
+
+    Location loc = op.getLoc();
+    auto unit = rewriter.getUnitAttr();
+    Value sa4D = tvFractalMemRef(
+        tvFlattenMemRef(getAsMemRef(op.getStageA(), rewriter), rewriter), M, K,
+        rewriter);
+    Value sb4D = tvFractalMemRef(
+        tvFlattenMemRef(getAsMemRef(op.getStageB(), rewriter), rewriter), K, N,
+        rewriter);
+    if (!sa4D || !sb4D)
+      return rewriter.notifyMatchFailure(op,
+                                         "mmad tile is not fractal-aligned");
+
+    Value aView = tvAsTensor(sa4D, /*writable=*/false, rewriter);
+    Value bView = tvAsTensor(sb4D, /*writable=*/false, rewriter);
+    // The accumulator may be the L0C buffer (first use) or a tensor carried
+    // through a K loop.
+    Value cView = op.getAcc();
+    if (auto accTy = dyn_cast<tile::BufType>(cView.getType())) {
+      Value c4D = tvFractalMemRef(
+          tvFlattenMemRef(getAsMemRef(cView, rewriter), rewriter), M, N,
+          rewriter);
+      if (!c4D)
+        return rewriter.notifyMatchFailure(
+            op, "mmad accumulator is not fractal-aligned");
+      cView = tvAsTensor(c4D, /*writable=*/true, rewriter);
+    }
+    if (!isa<RankedTensorType>(cView.getType()))
+      return rewriter.notifyMatchFailure(op,
+                                         "mmad accumulator is not a tensor");
+    auto mmad = rewriter.create<hivm::MmadL1Op>(
+        loc, TypeRange{cView.getType()}, aView, bView, op.getInit(),
+        op.getRealM(), op.getRealK(), op.getRealN(), cView,
+        /*per_channel_bias=*/Value{},
+        op.getTransposeA().has_value() ? unit : UnitAttr{},
+        op.getTransposeB().has_value() ? unit : UnitAttr{},
+        /*enable_HF32=*/UnitAttr{}, /*enable_I4=*/UnitAttr{});
+    mmad->setAttr("already_set_real_mkn", rewriter.getUnitAttr());
+    rewriter.replaceOp(op, mmad.getResult(0));
+    return success();
+  }
+};
+
+/// tile.fixpipe: drain L0C (buffer or tensor) to UB or GM.
+struct TileFixpipeToHIVM : OpRewritePattern<tile::FixpipeOp> {
+  using OpRewritePattern<tile::FixpipeOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(tile::FixpipeOp op,
+                                PatternRewriter &rewriter) const override {
+    Value src = op.getSrc();
+    int64_t M = 0, N = 0;
+    if (auto bufTy = dyn_cast<tile::BufType>(src.getType())) {
+      auto shape = bufTy.getShape();
+      if (shape.size() != 2)
+        return rewriter.notifyMatchFailure(op,
+                                           "fixpipe expects a rank-2 tile");
+      M = shape[0];
+      N = shape[1];
+      Value acc = getAsMemRef(src, rewriter);
+      Value c4D =
+          tvFractalMemRef(tvFlattenMemRef(acc, rewriter), M, N, rewriter);
+      if (!c4D)
+        return rewriter.notifyMatchFailure(
+            op, "fixpipe accumulator is not fractal-aligned");
+      src = tvAsTensor(c4D, /*writable=*/false, rewriter);
+    } else if (auto tTy = dyn_cast<RankedTensorType>(src.getType())) {
+      if (tTy.getRank() == 2) {
+        M = tTy.getShape()[0];
+        N = tTy.getShape()[1];
+      } else if (tTy.getRank() == 4 && tTy.getShape()[2] == 16 &&
+                 tTy.getShape()[3] == 16) {
+        // Fractal (NZ) L0C tile produced by tile.mmad.
+        M = tTy.getShape()[0] * 16;
+        N = tTy.getShape()[1] * 16;
+      } else {
+        return rewriter.notifyMatchFailure(op,
+                                           "fixpipe expects a rank-2 value");
+      }
+    } else {
+      // The source is not materialized yet (e.g. an unlowered tile.mmad).
+      return rewriter.notifyMatchFailure(
+          op, "fixpipe source is not materialized");
+    }
+
+    Location loc = op.getLoc();
+    Value dstMem = getAsMemRef(op.getDst(), rewriter);
+    auto dTy = dyn_cast<MemRefType>(dstMem.getType());
+    if (!dTy)
+      return rewriter.notifyMatchFailure(op,
+                                         "fixpipe dst must be a memref");
+
+    bool dstIsUb = false;
+    if (auto as =
+            dyn_cast_or_null<hivm::AddressSpaceAttr>(dTy.getMemorySpace()))
+      dstIsUb = as.getAddressSpace() == hivm::AddressSpace::UB;
+
+    Value dstView;
+    if (dstIsUb) {
+      SmallVector<int64_t> shape{M, N};
+      SmallVector<int64_t> strides{N, 1};
+      auto layout = StridedLayoutAttr::get(rewriter.getContext(), 0, strides);
+      auto viewTy = MemRefType::get(shape, dTy.getElementType(), layout,
+                                    dTy.getMemorySpace());
+      dstView = rewriter.create<memref::ReinterpretCastOp>(
+          loc, viewTy, dstMem, 0, shape, strides);
+    } else {
+      dstView =
+          tvGmTile2D(dstMem, M, N, op.getCOffset(), op.getLdc(), rewriter);
+    }
+
+    auto preQuant = hivm::FixpipePreQuantMode::NO_QUANT;
+    if (dTy.getElementType().isF16())
+      preQuant = hivm::FixpipePreQuantMode::F322F16;
+    else if (dTy.getElementType().isBF16())
+      preQuant = hivm::FixpipePreQuantMode::F322BF16;
+
+    rewriter.create<hivm::FixpipeOp>(
+        loc, TypeRange{}, src, dstView,
+        hivm::FixpipeDMAModeAttr::get(rewriter.getContext(),
+                                      hivm::FixpipeDMAMode::NZ2ND),
+        hivm::FixpipeDualDstModeAttr(), hivm::FixpipeSubBlockAttr(),
+        hivm::FixpipePreQuantModeAttr::get(rewriter.getContext(), preQuant),
+        hivm::FixpipePreReluModeAttr(), BoolAttr(), BoolAttr(), Value{});
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
 struct TileCubeLaunchToHIVM : OpRewritePattern<tile::CubeLaunchOp> {
   using OpRewritePattern<tile::CubeLaunchOp>::OpRewritePattern;
 
@@ -900,7 +1153,9 @@ struct CommonIRTensorViewToHIVMPass
       legalizeCubeLaunchPtrArgs(func);
     });
     RewritePatternSet patterns(&getContext());
-    patterns.add<TileLoadFromView, TileStoreToView, TileCubeLaunchToHIVM>(&getContext());
+    patterns.add<TileLoadFromView, TileStoreToView, TileCubeLaunchToHIVM,
+                 TileLoadL1ToHIVM, TileMmadToHIVM, TileFixpipeToHIVM>(
+        &getContext());
     if (failed(applyPatternsAndFoldGreedily(getOperation(), std::move(patterns))))
       return signalPassFailure();
   }
