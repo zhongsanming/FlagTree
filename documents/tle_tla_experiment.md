@@ -460,3 +460,23 @@ Conclusion: the remaining defect is below the MLIR/LLVM IR level (device
 template/link or scheduling), not in the TLE lowering. Next debugging needs
 device tooling (msprof/CANN logs) or a focused CANN-side reproduction of a
 standalone nd2nz+MMAD+fixpipe kernel.
+
+
+## Device fault: final diagnostics (2026-12-09)
+
+Additional checks on the fused path:
+
+- `unit_flag_mode` (the i8 in the `mma_tile_*` call) is 3 for the explicit
+  kernel and 0 for the vendor kernel.  This is chosen by the GraphSyncSolver
+  (`UnitFlagInfoBase`).  Running with
+  `--enable-hivm-unit-flag-sync=false` still faults identically, so unit-flag
+  scheduling is not the cause.
+- Kernel signatures, argument descriptors, L1/L0C/GM pointers, and the
+  nd2nz/MMAD/Fixpipe calls are otherwise identical to the working vendor path.
+- Fault is `aicore exception`, `l1 error info: 0x8a00070000`, at PC =
+  kernel base + 0x200, for 64x64 and single-block 16x16 tiles alike.
+
+At this point the defect is below the IR and needs device-side tooling
+(msprof / CANN logs) or a minimal CANN-side reproduction of a standalone
+nd2nz + MMAD + Fixpipe kernel to compare against.  The TLE lowering itself
+produces the same IR shape as the proven vendor path.
