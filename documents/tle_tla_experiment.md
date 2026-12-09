@@ -633,3 +633,20 @@ dead-code-eliminated, so the next iteration reads `acc` before any write;
 (`ptr<2>` vs `ptr<5>`).  Follow-up: give the MMAD explicit memory effects (or
 chain the accumulator SSA value) and revisit the core-type/split handling for
 multiple Cube ops.
+
+
+## Build note after the NPUIR rebase (2026-12-09)
+
+- `ninja libtriton.so` (the Python extension the runtime uses) builds and the
+  fused multi-block test passes.
+- A plain `ninja` fails in `triton-opt` / `triton-mlir-opt`:
+  `bishengir/Dialect/BMU/IR/BMUDialect.h.inc: file not found`.  CANN's
+  `ff18b9eea` added the BMU dialect and FlagTree's NPUIR integration does not
+  configure/generate it yet.
+- Do not copy the standalone NPUIR generated headers into the FlagTree build
+  directory: it overwrites `bishengir/Config/bishengir-config.h` with the
+  standalone configuration and breaks the whole build.  Re-running CMake
+  restores it.
+- Follow-up: add the BMU dialect (tablegen + libraries) to the FlagTree
+  `AscendNPU-IR` integration, or sync only the missing BMU generated headers
+  without the config header.
