@@ -672,3 +672,18 @@ Conclusion: K>BK needs a Cube-only L0C accumulate path (avoid the `vadd`
 decomposition) plus correct loop-carried L1/L0C synchronization.  Parked; the
 working configuration remains BK=64 with K=BK (multi-block M/N), which passes
 and is benchmarked.  The init-operand/runtime-loop experiments were reverted.
+
+
+## Robustness and tile sweep (2026-12-09)
+
+- bf16 fused matmul (`128x128x64`, tile 64): `maxdiff 0.09375`,
+  `allclose True` (the Fixpipe selects `F322BF16`).
+- Tile sweep at `512x512x64`:
+  - `BM=BN=64, BK=64`: correct (`maxdiff 0.01557`).
+  - `BM=BN=32` / `BM=BN=128` with `BK=64`: wrong (`maxdiff ~52`).  The
+    supported tile for the mixed M/N geometry is 64; the earlier full-matrix
+    `BM=BN=BK=64/128/256` cases did work, but mixing a 128 M/N tile with a
+    64 K tile does not.
+- Repeated benchmark (`512x512x64`, tile 64): fused 29.4-30.7 us
+  (1.09-1.14 TFLOPS) vs vendor 27.4 us (1.22 TFLOPS), ratio 1.07-1.12.
+- transposes are not yet supported by the geometry.

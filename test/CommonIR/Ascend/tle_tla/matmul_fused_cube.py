@@ -45,15 +45,17 @@ def matmul_kernel(A, B, C, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr,
     tile_cube_wait()
 
 
+DTYPE = os.environ.get("DTYPE", "float16")
+_TORCH_DTYPE = {"float16": torch.float16, "bfloat16": torch.bfloat16}[DTYPE]
 SZ = int(os.environ.get("SZ", "128"))
 TILE = int(os.environ.get("TILE", "64"))
 KZ = int(os.environ.get("KZ", str(TILE)))
 M = N = SZ
 K = KZ
 BM = BN = BK = TILE
-A = torch.randn((M, K), dtype=torch.float16, device="npu")
-B = torch.randn((K, N), dtype=torch.float16, device="npu")
-C = torch.empty((M, N), dtype=torch.float16, device="npu")
+A = torch.randn((M, K), dtype=_TORCH_DTYPE, device="npu")
+B = torch.randn((K, N), dtype=_TORCH_DTYPE, device="npu")
+C = torch.empty((M, N), dtype=_TORCH_DTYPE, device="npu")
 matmul_kernel[(M // BM, N // BN)](A, B, C, M, N, K, BM, BN, BK, L1, L0C)
 torch.npu.synchronize()
 ref = (A.float() @ B.float()).to(torch.float16)

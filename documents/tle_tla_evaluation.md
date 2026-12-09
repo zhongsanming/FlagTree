@@ -59,9 +59,9 @@ Rough edges:
 M=N=512, K=64, tile 64, 8x8 grid, Ascend 950DT (single NPU):
 
 ```
-fused TLE Cube   29.9 us   1.121 TFLOPS
-vendor tl.dot    27.7 us   1.210 TFLOPS
-ratio            1.079
+fused TLE Cube   29.4-30.7 us   1.09-1.14 TFLOPS
+vendor tl.dot    27.4 us        1.22 TFLOPS
+ratio            1.07-1.12
 ```
 
 Both match the fp32 reference to the same fp16 rounding (maxdiff 0.01514).
@@ -90,6 +90,13 @@ is blocked by the K-accumulation issue.
   decomposition for `init=false`, VF outlining, and the NPUIR build/version
   coupling. The rebase from `efb714158` to CANN `ff18b9eea` was necessary to
   make the fused IR run.
+
+## Robustness limits
+
+- bf16 works (`maxdiff 0.09`).
+- Only `BM=BN=64, BK=64` is correct for the multi-block geometry; 32/128 M/N
+  tiles with BK=64 give wrong results.
+- `transpose_a`/`transpose_b` are not implemented in the geometry yet.
 
 ## K > BK blocker (concrete)
 
