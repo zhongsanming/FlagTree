@@ -687,3 +687,24 @@ and is benchmarked.  The init-operand/runtime-loop experiments were reverted.
 - Repeated benchmark (`512x512x64`, tile 64): fused 29.4-30.7 us
   (1.09-1.14 TFLOPS) vs vendor 27.4 us (1.22 TFLOPS), ratio 1.07-1.12.
 - transposes are not yet supported by the geometry.
+
+
+## Tool build: LLVM coupling root cause (2026-12-09)
+
+`libtriton.so` builds and runs, but `ninja` also tries `triton-opt` /
+`triton-mlir-opt`, which include `bishengir/InitAllDialects.h`; the new
+dialsects (BMU, TensorView, ...) have no generated headers in the FlagTree
+build directory.  The root cause is LLVM coupling, not a missing file:
+
+- The standalone NPUIR build uses the in-tree Huawei LLVM `8996493`.
+- The FlagTree build uses `$LLVM_SYSPATH` (a different patched LLVM).
+- Copying the standalone generated `.inc` headers into the FlagTree build
+  fails (`mesh` undeclared, `getIndexingMapsArray` missing) because they were
+  generated against the other LLVM.
+- Copying the whole tree also overwrites `bishengir/Config/bishengir-config.h`
+  with the standalone configuration.
+
+Proper fix: build FlagTree against the same LLVM as NPUIR, or generate all
+NPUIR dialect headers inside the FlagTree build (and add the BMU/TensorView
+tablegen targets there).  Until then `ninja libtriton.so` is the supported
+target.  Re-running CMake restores a polluted build directory.
