@@ -31,6 +31,7 @@
 
 #include "ascend/include/CommonIRToHIVM/Passes.h"
 #include "ascend/include/CommonIRToHIVM/ReduceSumStrengthPass.h"
+#include "bishengir/Dialect/HIVMAVE/IR/HIVMAVE.h"
 #include "mlir-ext/Dialect/CommonIR/IR/CommonIRDialect.h"
 #include "mlir-ext/Dialect/CommonIR/Transforms/Passes.h"
 #include "mlir/Dialect/Func/Extensions/InlinerExtension.h"
@@ -486,7 +487,8 @@ void init_triton_ascend(py::module &&m) {
   m.def("load_dialects", [](mlir::MLIRContext &context) {
     mlir::DialectRegistry registry;
     registry.insert<mlir::triton::ascend::TritonAscendDialect,
-                    mlir::triton::tile::CommonIRDialect>();
+                    mlir::triton::tile::CommonIRDialect,
+                    mlir::hivmave::AVEDialect>();
     // commonir-to-hivm is followed by the Inliner, which aborts unless the func
     // dialect's inliner interface is registered.
     mlir::func::registerInlinerExtension(registry);

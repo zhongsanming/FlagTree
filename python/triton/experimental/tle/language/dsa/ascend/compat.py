@@ -136,10 +136,13 @@ def from_buffer_to_tensor_pointer(src: buffer, _semantic=None) -> tl.tensor:
 
 
 @builtin
-def copy(src, dst, shape, inter_no_alias=None, _semantic=None):
+def copy(src, dst, shape, inter_no_alias=None, params=None, _semantic=None):
     """Copy data from `src` to `dst` shaped by `shape`.
 
     :param inter_no_alias: If True, the copy is annotated as no aliasing between different iterations.
+    :param params: optional explicit DMA parameters.  When given, the route is
+        inferred from the operand memory spaces and lowered as a ``tile.dma``;
+        otherwise the generic ``tile.copy`` path is used.
     """
     assert len(shape) != 0, "Can't deduce copy extents from args"
 
@@ -147,6 +150,13 @@ def copy(src, dst, shape, inter_no_alias=None, _semantic=None):
     if inter_no_alias is None:
         inter_no_alias = _current_hint("inter_no_alias", False)
     inter_no_alias = _unwrap_if_constexpr(inter_no_alias)
+    params = _unwrap_if_constexpr(params)
+    if params is not None:
+        route = _DMA_ROUTES.get((_space_name(src), _space_name(dst)))
+        if route is None:
+            raise ValueError(f"no explicit DMA route for {_space_name(src)} -> {_space_name(dst)}")
+        _dma(route, src, dst, params, _semantic)
+        return
     tle_semantic.copy(src, dst, shape, inter_no_alias, _semantic.builder)
 
 
@@ -547,6 +557,140 @@ def tile_store(src, value=None, index=None, dst=None, src_space=None, _semantic=
     tle_semantic.tile_store(src, dst, value, index, _semantic.builder, src_space)
 
 
+# ---------------------------------------------------------------------------
+# Explicit DMA routes (tile.dma)
+# ---------------------------------------------------------------------------
+
+def _space_name(value):
+    """Best-effort memory-space name for a buffer or tensor pointer."""
+    if isinstance(value, tl.tensor):
+        return "GM"
+    space = getattr(value, "space", None)
+    if space is None:
+        return "GM"
+    real = getattr(space, "real_address_space", None)
+    text = str(real if real is not None else space)
+    return text.rsplit(".", 1)[-1].upper()
+
+
+_DMA_ROUTES = {
+    ("GM", "UB"): "gm2ub",
+    ("UB", "GM"): "ub2gm",
+    ("GM", "L1"): "gm2l1",
+    ("L1", "GM"): "l1togm",
+    ("UB", "L1"): "ub2l1",
+    ("L1", "UB"): "l1toub",
+    ("L1", "L0A"): "l1tol0",
+    ("L1", "L0B"): "l1tol0",
+    ("L0C", "GM"): "l0ctogm",
+    ("L0C", "UB"): "l0ctoub",
+    ("L0C", "L1"): "l0ctol1",
+    ("L1", "BT"): "l1tobt",
+}
+
+
+def _handle(value):
+    handle = getattr(value, "handle", None)
+    if handle is None:
+        raise TypeError(f"DMA operand must be a TLE buffer or tl.tensor, got {type(value).__name__}")
+    return handle
+
+
+def _dma(route, src, dst, params, _semantic):
+    builder = _semantic.builder
+    builder.create_tile_dma(_handle(src), _handle(dst), route, dict(params or {}))
+
+
+@builtin
+def dma(route, src, dst, params=None, _semantic=None):
+    """Emit an explicit ``tile.dma`` route.
+
+    ``params`` is a compile-time dict whose values become MLIR attributes
+    (bool/int/float/str).  See the route-specific helpers below for the
+    accepted keys.
+    """
+    route = _unwrap_if_constexpr(route)
+    _dma(str(route), src, dst, _unwrap_if_constexpr(params), _semantic)
+
+
+@builtin
+def load_gm_to_ub(src, dst, params=None, _semantic=None):
+    """GM -> UB (MTE2). ``params``: ``l2_cache_ctrl``."""
+    _dma("gm2ub", src, dst, _unwrap_if_constexpr(params), _semantic)
+
+
+@builtin
+def store_ub_to_gm(src, dst, _semantic=None):
+    """UB -> GM (MTE3)."""
+    _dma("ub2gm", src, dst, None, _semantic)
+
+
+@builtin
+def load_gm_to_l1(src, dst, params=None, _semantic=None):
+    """GM -> L1 with ND-to-NZ conversion. ``params``: ``l2_cache_ctrl`` (0..4)."""
+    _dma("gm2l1", src, dst, _unwrap_if_constexpr(params), _semantic)
+
+
+@builtin
+def load_gm_to_l1_mx_scale(src, dst, params=None, _semantic=None):
+    """GM -> L1 MX scale transfer. ``params``: ``is_transposed``."""
+    _dma("gm2l1_mx", src, dst, _unwrap_if_constexpr(params), _semantic)
+
+
+@builtin
+def copy_ub_to_l1(src, dst, _semantic=None):
+    """UB -> L1 on-chip copy."""
+    _dma("ub2l1", src, dst, None, _semantic)
+
+
+@builtin
+def copy_l1_to_ub(src, dst, params=None, _semantic=None):
+    """L1 -> UB copy. ``params``: ``sub_block_idx``."""
+    _dma("l1toub", src, dst, _unwrap_if_constexpr(params), _semantic)
+
+
+@builtin
+def copy_l1_to_bt(src, dst, params=None, _semantic=None):
+    """L1 -> bias table copy. ``params``: ``n`` (defaults to the last src dim)."""
+    params = dict(_unwrap_if_constexpr(params) or {})
+    if "n" not in params:
+        params["n"] = int(src.shape[-1])
+    _dma("l1tobt", src, dst, params, _semantic)
+
+
+@builtin
+def copy_l1_to_l0(src, dst, params=None, _semantic=None):
+    """L1 -> L0A/L0B copy. ``params``: ``is_transposed``."""
+    _dma("l1tol0", src, dst, _unwrap_if_constexpr(params), _semantic)
+
+
+@builtin
+def copy_l1_to_gm(src, dst, _semantic=None):
+    """L1 -> GM with NZ-to-ND conversion."""
+    _dma("l1togm", src, dst, None, _semantic)
+
+
+@builtin
+def store_l0c_to_gm(src, dst, params=None, _semantic=None):
+    """L0C -> GM fixpipe. ``params``: ``dma_mode``/``pre_quant``/``pre_relu``/
+    ``quant_scale``."""
+    _dma("l0ctogm", src, dst, _unwrap_if_constexpr(params), _semantic)
+
+
+@builtin
+def copy_l0c_to_ub(src, dst, params=None, _semantic=None):
+    """L0C -> UB fixpipe. ``params``: ``dma_mode``/``dual_dst_mode``/
+    ``sub_block_idx``/``pre_quant``/``pre_relu``/``quant_scale``."""
+    _dma("l0ctoub", src, dst, _unwrap_if_constexpr(params), _semantic)
+
+
+@builtin
+def copy_l0c_to_l1(src, dst, params=None, _semantic=None):
+    """L0C -> L1 fixpipe. ``params``: ``dma_mode``/``channel_split``/
+    ``c0_pad_en``/``pre_quant``/``pre_relu``/``quant_scale``."""
+    _dma("l0ctol1", src, dst, _unwrap_if_constexpr(params), _semantic)
+
+
 __all__ = [
     "Workspace",
     "alloc",
@@ -581,4 +725,17 @@ __all__ = [
     "tensor_to_tile",
     "from_buffer_to_tensor_pointer",
     "workspace",
+    "dma",
+    "load_gm_to_ub",
+    "store_ub_to_gm",
+    "load_gm_to_l1",
+    "load_gm_to_l1_mx_scale",
+    "copy_ub_to_l1",
+    "copy_l1_to_ub",
+    "copy_l1_to_bt",
+    "copy_l1_to_l0",
+    "copy_l1_to_gm",
+    "store_l0c_to_gm",
+    "copy_l0c_to_ub",
+    "copy_l0c_to_l1",
 ]

@@ -21,7 +21,7 @@
 Ascend-specific code generation handlers for 'with' statement context managers.
 """
 
-__all__ = ["handle_scope_with", "mangle_ty"]
+__all__ = ["handle_scope_with", "handle_simd_scope_with", "mangle_ty"]
 import ast
 
 
@@ -65,6 +65,11 @@ def _extract_scope_attributes(context_expr):
     for keyword in context_expr.keywords:
         if isinstance(keyword.value, ast.Constant):
             scope_attrs[keyword.arg] = keyword.value.value
+    # ``tle.scope("simd")`` uses a single positional constant.
+    if not scope_attrs and len(context_expr.args) == 1:
+        arg = context_expr.args[0]
+        if isinstance(arg, ast.Constant):
+            scope_attrs["core_mode"] = arg.value
     return scope_attrs
 
 
@@ -151,6 +156,8 @@ def handle_scope_with(generator, node):
 
     context_expr = node.items[0].context_expr
     scope_attrs = _extract_scope_attributes(context_expr)
+    if scope_attrs.get("core_mode") == "simd":
+        return handle_simd_scope_with(generator, node)
 
     with enter_sub_region(generator) as sr:
         liveins, _ = sr
@@ -201,4 +208,27 @@ def handle_scope_with(generator, node):
     # Convert IR values back to tensor objects
     for i, name in enumerate(names):
         generator.set_value(name, _reconstruct_value_from_ir(language, scope_op.get_result(i), ret_types[i]))
+    return None
+
+
+def handle_simd_scope_with(generator, node):
+    """Handle ``with tle.simd_scope():`` by emitting ``tile.simd_scope``.
+
+    The CommonIR region op has no results (values defined inside the scope do
+    not escape), so the body is visited exactly once inside the new region.
+    ``enter_sub_region`` restores the outer lexical scope on exit.
+    """
+    from triton.compiler.code_generator import enter_sub_region
+
+    with enter_sub_region(generator) as sr:
+        liveins, _ = sr
+        ip, last_loc = generator._get_insertion_point_and_loc()
+        scope_op = generator.builder.create_tile_simd_scope()
+        entry_block = generator.builder.create_block_with_parent(scope_op.get_region(0), [])
+        generator.builder.set_insertion_point_to_start(entry_block)
+        generator.lscope = liveins.copy()
+        generator.visit_compound_statement(node.body)
+        generator.builder.set_insertion_point_to_end(entry_block)
+        generator.builder.tile_simd_scope_return()
+        generator._set_insertion_point_and_loc(ip, last_loc)
     return None

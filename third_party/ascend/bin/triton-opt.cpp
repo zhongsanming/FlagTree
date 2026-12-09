@@ -31,7 +31,20 @@
 //
 //===----------------------------------------------------------------------===//
 
-#include "bishengir/InitAllDialects.h"
+// Register the BishengIR dialects explicitly instead of pulling in
+// InitAllDialects.h, which also drags in BMU. BMU is not part of the
+// standalone IR build used by FlagTree and its intrinsics are not needed by
+// this driver.
+#include "bishengir/Dialect/Annotation/IR/Annotation.h"
+#include "bishengir/Dialect/HACC/IR/HACC.h"
+#include "bishengir/Dialect/HFusion/IR/HFusion.h"
+#include "bishengir/Dialect/HIVM/IR/HIVM.h"
+#include "bishengir/Dialect/HIVMAVE/IR/HIVMAVE.h"
+#include "bishengir/Dialect/MathExt/IR/MathExt.h"
+#include "bishengir/Dialect/MemRefExt/IR/MemRefExt.h"
+#include "bishengir/Dialect/Scope/IR/Scope.h"
+#include "bishengir/Dialect/Symbol/IR/Symbol.h"
+#include "bishengir/Dialect/TensorView/IR/TensorViewDialect.h"
 
 #include "mlir/Dialect/Func/Extensions/InlinerExtension.h"
 #include "mlir/InitAllDialects.h"
@@ -133,7 +146,16 @@ int main(int argc, char **argv) {
 
   // BiShengIR: hivm / hfusion / scope / hacc / annotation dialects and their
   // bufferization and tiling external models.
-  bishengir::registerAllDialects(registry);
+  registry.insert<mlir::annotation::AnnotationDialect,
+                  mlir::hacc::HACCDialect,
+                  mlir::hfusion::HFusionDialect,
+                  mlir::hivm::HIVMDialect,
+                  mlir::hivmave::AVEDialect,
+                  mlir::mathExt::MathExtDialect,
+                  mlir::scope::ScopeDialect,
+                  mlir::symbol::SymbolDialect,
+                  mlir::tv::TensorViewDialect,
+                  bishengir::memref_ext::MemRefExtDialect>();
 
   registry.insert<mlir::triton::TritonDialect,
                   mlir::triton::ascend::TritonAscendDialect,

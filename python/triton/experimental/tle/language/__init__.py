@@ -74,6 +74,38 @@ from .communication import (
 )
 from triton._flagtree_backend import FLAGTREE_BACKEND
 
+from . import simd
+from .simd import (
+    vreg,
+    vreg_type,
+    vload,
+    vload_vreg,
+    vstore,
+    vadd,
+    vsub,
+    vmul,
+    vdiv,
+    vmax,
+    vmin,
+    vand,
+    vor,
+    vxor,
+    vabs,
+    vneg,
+    vnot,
+    vrelu,
+    vsqrt,
+    vadds,
+    vmuls,
+    vmaxs,
+    vmins,
+)
+
+if FLAGTREE_BACKEND == "ascend":
+    from triton.language.extra.cann.extension.scope import simd_scope
+else:  # pragma: no cover - the register tier is Ascend-only today
+    simd_scope = None
+
 if FLAGTREE_BACKEND == "ascend":
     # The 3.5 Ascend tutorials use the SHMEM/HCCL communicator and the
     # symm_at/get_rank distributed primitives, not the FlagCX path above.
@@ -183,6 +215,31 @@ __all__ = [
     "MemoryOrder",
     "MemoryScope",
     "GroupKind",
+    "simd",
+    "simd_scope",
+    "vreg",
+    "vreg_type",
+    "vload",
+    "vload_vreg",
+    "vstore",
+    "vadd",
+    "vsub",
+    "vmul",
+    "vdiv",
+    "vmax",
+    "vmin",
+    "vand",
+    "vor",
+    "vxor",
+    "vabs",
+    "vneg",
+    "vnot",
+    "vrelu",
+    "vsqrt",
+    "vadds",
+    "vmuls",
+    "vmaxs",
+    "vmins",
 ]
 
 if hasattr(_language, "tensor_view_type"):

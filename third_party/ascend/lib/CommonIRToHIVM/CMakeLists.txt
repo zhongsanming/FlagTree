@@ -8,6 +8,8 @@ add_triton_library(CommonIRToHIVM
   LINK_LIBS
   CommonIRIR
   BiShengIRHIVMDialect
+  MLIRAVEDialect
+  BiShengIRScopeDialect
   MLIRIR
   MLIRPass
   MLIRTransforms
@@ -18,3 +20,6 @@ add_triton_library(CommonIRToHIVM
   MLIRBufferizationDialect
   MLIRArithDialect
 )
+
+# Ensure the AVE dialect generated headers exist before this library compiles.
+add_dependencies(CommonIRToHIVM MLIRAVEDialect)

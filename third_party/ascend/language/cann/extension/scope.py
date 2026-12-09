@@ -20,9 +20,29 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 # THE SOFTWARE.
 
-__all__ = ["scope"]
+__all__ = ["scope", "simd_scope"]
 
 from triton.language.core import _unwrap_if_constexpr
+
+
+class simd_scope:
+    """Context manager marking a register-level SIMD (vector function) region.
+
+    ``with tle.simd_scope():`` emits a ``tile.simd_scope`` region.  The Ascend
+    lowering turns it into a ``scope.scope`` carrying the HIVM SIMD VF markers.
+    The class is only a compile-time marker; the code generator intercepts the
+    ``with`` statement, so no instance is created inside a kernel.
+    """
+
+    def __init__(self, *args, **kwargs):
+        if kwargs.get("_builder") is not None:
+            raise RuntimeError("simd_scope is a compile-time marker and cannot be instantiated")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        return False
 
 
 class scope:
@@ -48,8 +68,8 @@ class scope:
         self._semantic = _semantic
 
         # Validate core_mode
-        if self.core_mode not in ("cube", "vector"):
-            raise ValueError(f'core_mode must be "cube" or "vector", got {self.core_mode}')
+        if self.core_mode not in ("cube", "vector", "simd"):
+            raise ValueError(f'core_mode must be "cube", "vector" or "simd", got {self.core_mode}')
 
     def __enter__(self):
         if self._builder is None:

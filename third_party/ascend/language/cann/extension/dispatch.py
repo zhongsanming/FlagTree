@@ -21,13 +21,14 @@
 Dispatch table for Ascend-specific 'with' statement context managers.
 """
 
-from .scope import scope
-from .code_generator import handle_scope_with, mangle_ty
+from .scope import scope, simd_scope
+from .code_generator import handle_scope_with, handle_simd_scope_with, mangle_ty
 
 __all__ = ["ASCEND_WITH_DISPATCH"]
 
 # Registry of 'with' statement handlers for Ascend extension
 ASCEND_WITH_DISPATCH = {
     scope: handle_scope_with,
+    simd_scope: handle_simd_scope_with,
     "mangle_ty": mangle_ty,
 }

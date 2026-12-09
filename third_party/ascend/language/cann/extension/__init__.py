@@ -46,7 +46,7 @@ from .core import (
     conv2d,
 )
 
-from .scope import scope
+from .scope import scope, simd_scope
 
 from .custom_op import (
     custom,
@@ -126,6 +126,7 @@ __all__ = [
 
     # scope
     "scope",
+    "simd_scope",
 
     # custom op
     "custom",

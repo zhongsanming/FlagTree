@@ -4,6 +4,12 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR}/lib)
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 
+# AscendNPU-IR generates AVE type accessors that trip this warning; keep it
+# non-fatal while the upstream generated code is being cleaned up.
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  add_compile_options(-Wno-error=return-stack-address)
+endif()
+
 # Triton Ascend is dependent on AscendNPU IR. The subdirectory is added from the
 # top-level CMakeLists (flagtree_configure_ascend_npu_ir_dependency), which also
 # sets ASCENDNPU_IR_SRC_DIR / ASCENDNPU_IR_BINARY_DIR and the BISHENGIR_* options,
@@ -126,11 +132,15 @@ add_triton_plugin(TritonAscend
   TritonToLinalg
   BiShengIRScopeDialect
   BiShengIRHIVMDialect
+  MLIRAVEDialect
   MLIRMemRefDialect
   MLIRTensorDialect
   MLIRBufferizationDialect
   MLIRArithDialect
 )
+
+# Ensure AVE TableGen headers are available before triton_ascend.cc compiles.
+add_dependencies(TritonAscend MLIRAVEDialect)
 
 target_compile_definitions(TritonAscend PRIVATE __TLE_DSA__)
 target_link_libraries(TritonAscend PRIVATE CommonIRToHIVM CommonIRTransforms)

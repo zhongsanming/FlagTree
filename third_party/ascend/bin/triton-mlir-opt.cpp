@@ -20,8 +20,18 @@
 //
 //===----------------------------------------------------------------------===//
 
-// BishengIR includes
-#include "bishengir/InitAllDialects.h"
+// BishengIR includes. Register explicitly so the standalone build does not
+// need BMU (which is not part of STANDALONE_IR_BUILD_DIALECT).
+#include "bishengir/Dialect/Annotation/IR/Annotation.h"
+#include "bishengir/Dialect/HACC/IR/HACC.h"
+#include "bishengir/Dialect/HFusion/IR/HFusion.h"
+#include "bishengir/Dialect/HIVM/IR/HIVM.h"
+#include "bishengir/Dialect/HIVMAVE/IR/HIVMAVE.h"
+#include "bishengir/Dialect/MathExt/IR/MathExt.h"
+#include "bishengir/Dialect/MemRefExt/IR/MemRefExt.h"
+#include "bishengir/Dialect/Scope/IR/Scope.h"
+#include "bishengir/Dialect/Symbol/IR/Symbol.h"
+#include "bishengir/Dialect/TensorView/IR/TensorViewDialect.h"
 
 #include "mlir/InitAllDialects.h"
 #include "mlir/InitAllExtensions.h"
@@ -34,8 +44,17 @@ int main(int argc, char **argv) {
   mlir::DialectRegistry registry;
   mlir::registerAllDialects(registry);
 
-  // Register BishengIR dialects and passes
-  bishengir::registerAllDialects(registry);
+  // Register the BishengIR dialects used by the Ascend pipeline.
+  registry.insert<mlir::annotation::AnnotationDialect,
+                  mlir::hacc::HACCDialect,
+                  mlir::hfusion::HFusionDialect,
+                  mlir::hivm::HIVMDialect,
+                  mlir::hivmave::AVEDialect,
+                  mlir::mathExt::MathExtDialect,
+                  mlir::scope::ScopeDialect,
+                  mlir::symbol::SymbolDialect,
+                  mlir::tv::TensorViewDialect,
+                  bishengir::memref_ext::MemRefExtDialect>();
 
   return mlir::asMainReturnCode(mlir::MlirOptMain(
       argc, argv, "Triton-Ascend optimizer driver\n", registry));

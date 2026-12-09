@@ -615,6 +615,96 @@ void init_tle_dsa_ir(py::module &&m) {
            [](TritonOpBuilder &self) -> void {
              self.create<mlir::triton::tile::CubeWaitOp>();
            })
+      // tile.dma — unified explicit DMA route.  `params` is a Python dict of
+      // compile-time knobs; values become Bool/I64/F32/String attributes.
+      .def("create_tile_dma",
+           [](TritonOpBuilder &self, Value &src, Value &dst,
+              std::string &route, py::dict &params) -> void {
+             auto &builder = self.getBuilder();
+             SmallVector<NamedAttribute> attrs;
+             for (auto item : params) {
+               std::string key = py::cast<std::string>(item.first);
+               Attribute value;
+               if (py::isinstance<py::bool_>(item.second))
+                 value = builder.getBoolAttr(py::cast<bool>(item.second));
+               else if (py::isinstance<py::int_>(item.second))
+                 value = builder.getI64IntegerAttr(py::cast<int64_t>(item.second));
+               else if (py::isinstance<py::float_>(item.second))
+                 value = mlir::FloatAttr::get(builder.getF32Type(),
+                                              py::cast<double>(item.second));
+               else if (py::isinstance<py::str>(item.second))
+                 value = builder.getStringAttr(py::cast<std::string>(item.second));
+               else
+                 throw py::type_error("tile.dma params values must be bool/int/float/str");
+               attrs.push_back(builder.getNamedAttr(key, value));
+             }
+             auto dict = builder.getDictionaryAttr(attrs);
+             self.create<mlir::triton::tile::DmaOp>(
+                 src, dst, builder.getStringAttr(route), dict);
+           })
+      // ---------------------------------------------------------------------
+      // Vector-register (SIMD) tier.
+      // ---------------------------------------------------------------------
+      .def("tile_get_vreg_type",
+           [](TritonOpBuilder &self, int64_t lanes,
+              Type &elementType) -> Type {
+             return mlir::triton::tile::VRegType::get(
+                 self.getBuilder().getContext(), lanes, elementType);
+           })
+      .def("create_tile_vload",
+           [](TritonOpBuilder &self, Value &src, Type &vregType,
+              std::string &dist) -> Value {
+             auto distAttr = dist.empty()
+                                 ? mlir::StringAttr()
+                                 : self.getBuilder().getStringAttr(dist);
+             return self.create<mlir::triton::tile::VLoadOp>(
+                            vregType, src, distAttr)
+                 .getResult();
+           })
+      .def("create_tile_vstore",
+           [](TritonOpBuilder &self, Value &dst, Value &value,
+              std::string &dist) -> void {
+             auto distAttr = dist.empty()
+                                 ? mlir::StringAttr()
+                                 : self.getBuilder().getStringAttr(dist);
+             self.create<mlir::triton::tile::VStoreOp>(dst, value, distAttr);
+           })
+      .def("create_tile_vstore_mask",
+           [](TritonOpBuilder &self, Value &dst, Value &value, Value &mask,
+              std::string &dist) -> void {
+             auto distAttr = dist.empty()
+                                 ? mlir::StringAttr()
+                                 : self.getBuilder().getStringAttr(dist);
+             self.create<mlir::triton::tile::VStoreMaskOp>(dst, value, mask,
+                                                           distAttr);
+           })
+      .def("create_tile_vop",
+           [](TritonOpBuilder &self, std::string &kind,
+              std::vector<Value> &inputs, Type &resultType,
+              std::optional<std::vector<int64_t>> scalarImms,
+              std::string &mode) -> Value {
+             auto &builder = self.getBuilder();
+             mlir::DenseI64ArrayAttr scalarAttr;
+             if (scalarImms)
+               scalarAttr = builder.getDenseI64ArrayAttr(*scalarImms);
+             auto modeAttr = mode.empty() ? mlir::StringAttr()
+                                          : builder.getStringAttr(mode);
+             return self
+                 .create<mlir::triton::tile::VOp>(
+                     resultType, builder.getStringAttr(kind),
+                     mlir::ValueRange(inputs), scalarAttr, modeAttr)
+                 .getResult();
+           })
+      .def("create_tile_simd_scope",
+           [](TritonOpBuilder &self) -> OpState {
+             auto op =
+                 self.create<mlir::triton::tile::SimdScopeOp>(TypeRange{});
+             return OpState(op);
+           })
+      .def("tile_simd_scope_return",
+           [](TritonOpBuilder &self) -> void {
+             self.create<mlir::triton::tile::YieldOp>();
+           })
 #endif
       ;
 }

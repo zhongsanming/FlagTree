@@ -44,6 +44,8 @@
 #include "ascend/include/CommonIRToHIVM/Passes.h"
 
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
+#include "bishengir/Dialect/HIVMAVE/IR/HIVMAVE.h"
+#include "bishengir/Dialect/Scope/IR/Scope.h"
 #include "mlir-ext/Dialect/CommonIR/IR/CommonIRDialect.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
@@ -755,6 +757,474 @@ struct FoldStagingCopyPattern : public OpRewritePattern<memref::CopyOp> {
 };
 
 // =============================================================================
+// Vector-register (SIMD) lowering
+//
+// tile.vreg values become MLIR builtin `vector<lanes x elem>` values, the
+// natural value type of the AVE register file.  tile.vload/vstore lower to
+// hivmave.vload / hivmave.masked_store and tile.vop lowers to the matching
+// hivmave arithmetic op.  tile.simd_scope becomes a scope.scope carrying the
+// vector-function markers consumed by the bishengir outline-scope pass.
+// =============================================================================
+
+static VectorType vregToVector(tile::VRegType ty) {
+  return VectorType::get({ty.getLanes()}, ty.getElementType());
+}
+
+/// Return the value as an AVE vector, or null when the producer has not been
+/// rewritten yet.  Returning null lets the greedy driver retry after the
+/// defining tile.vload/tile.vop has been lowered.
+static Value getAsVector(Value value) {
+  if (isa<VectorType>(value.getType()))
+    return value;
+  return Value();
+}
+
+static SmallVector<Value> zeroIndices(Location loc, MemRefType ty,
+                                      PatternRewriter &rewriter) {
+  SmallVector<Value> indices;
+  for (int64_t i = 0; i < ty.getRank(); ++i)
+    indices.push_back(rewriter.create<arith::ConstantIndexOp>(loc, 0));
+  return indices;
+}
+
+static Value makeAllTrueMask(Location loc, VectorType vecTy,
+                             PatternRewriter &rewriter) {
+  auto maskTy = VectorType::get(
+      {vecTy.getShape()[0]}, IntegerType::get(rewriter.getContext(), 1));
+  return rewriter
+      .create<hivmave::VFPgeOp>(loc, maskTy, hivmave::PgePattern::ALL)
+      .getResult();
+}
+
+static Value makeScalarConstant(Location loc, Type elemTy, int64_t value,
+                                PatternRewriter &rewriter) {
+  if (auto intTy = dyn_cast<IntegerType>(elemTy))
+    return rewriter.create<arith::ConstantOp>(
+        loc, IntegerAttr::get(intTy, value));
+  if (isa<FloatType>(elemTy))
+    return rewriter.create<arith::ConstantOp>(
+        loc, FloatAttr::get(elemTy, static_cast<double>(value)));
+  return Value();
+}
+
+static std::optional<hivmave::LoadDist> resolveLoadDist(StringRef dist) {
+  return hivmave::symbolizeLoadDist(dist);
+}
+
+static std::optional<hivmave::StoreDist> resolveStoreDist(StringRef dist,
+                                                          Type elemTy) {
+  if (!dist.empty())
+    return hivmave::symbolizeStoreDist(dist);
+  std::string normal =
+      "NORM_B" + std::to_string(elemTy.getIntOrFloatBitWidth());
+  return hivmave::symbolizeStoreDist(normal);
+}
+
+struct TileVLoadToAVE : OpRewritePattern<tile::VLoadOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(tile::VLoadOp op,
+                                PatternRewriter &rewriter) const final {
+    Value base = getAsMemRef(op->getOperand(0), rewriter);
+    auto memTy = dyn_cast<MemRefType>(base.getType());
+    if (!memTy)
+      return failure();
+    auto regTy = op.getResult().getType();
+    auto vecTy = vregToVector(regTy);
+    auto distAttr = op.getDistAttr();
+    StringRef dist = distAttr ? distAttr.getValue() : "NORM";
+    auto distEnum = resolveLoadDist(dist);
+    if (!distEnum) {
+      op.emitError("unknown AVE load distribution: ") << dist;
+      return failure();
+    }
+    auto indices = zeroIndices(op.getLoc(), memTy, rewriter);
+    auto load = rewriter.create<hivmave::VFLoadOp>(
+        op.getLoc(), vecTy, hivmave::LoadDistAttr::get(op.getContext(), *distEnum),
+        base, indices);
+    rewriter.replaceOp(op, load.getResult(0));
+    return success();
+  }
+};
+
+struct TileVStoreToAVE : OpRewritePattern<tile::VStoreOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(tile::VStoreOp op,
+                                PatternRewriter &rewriter) const final {
+    Value val = getAsVector(op->getOperand(1));
+    if (!val)
+      return failure();
+    Value base = getAsMemRef(op->getOperand(0), rewriter);
+    auto memTy = dyn_cast<MemRefType>(base.getType());
+    if (!memTy)
+      return failure();
+    auto vecTy = cast<VectorType>(val.getType());
+    auto distEnum =
+        resolveStoreDist(op.getDistAttr() ? op.getDistAttr().getValue() : "", vecTy.getElementType());
+    if (!distEnum) {
+      op.emitError("unknown AVE store distribution");
+      return failure();
+    }
+    Value mask = makeAllTrueMask(op.getLoc(), vecTy, rewriter);
+    auto indices = zeroIndices(op.getLoc(), memTy, rewriter);
+    rewriter.create<hivmave::VFMaskedStoreOp>(
+        op.getLoc(),
+        hivmave::StoreDistAttr::get(op.getContext(), *distEnum), base, indices,
+        mask, val);
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
+struct TileVStoreMaskToAVE : OpRewritePattern<tile::VStoreMaskOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(tile::VStoreMaskOp op,
+                                PatternRewriter &rewriter) const final {
+    Value val = getAsVector(op->getOperand(1));
+    Value mask = getAsVector(op->getOperand(2));
+    if (!val || !mask)
+      return failure();
+    Value base = getAsMemRef(op->getOperand(0), rewriter);
+    auto memTy = dyn_cast<MemRefType>(base.getType());
+    if (!memTy)
+      return failure();
+    auto vecTy = cast<VectorType>(val.getType());
+    auto distEnum =
+        resolveStoreDist(op.getDistAttr() ? op.getDistAttr().getValue() : "", vecTy.getElementType());
+    if (!distEnum) {
+      op.emitError("unknown AVE store distribution");
+      return failure();
+    }
+    auto indices = zeroIndices(op.getLoc(), memTy, rewriter);
+    rewriter.create<hivmave::VFMaskedStoreOp>(
+        op.getLoc(),
+        hivmave::StoreDistAttr::get(op.getContext(), *distEnum), base, indices,
+        mask, val);
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
+struct TileVOpToAVE : OpRewritePattern<tile::VOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(tile::VOp op,
+                                PatternRewriter &rewriter) const final {
+    Location loc = op.getLoc();
+    auto vecTy = vregToVector(op.getResult().getType());
+    SmallVector<Value> inputs;
+    for (Value input : op.getInputs()) {
+      Value vec = getAsVector(input);
+      if (!vec)
+        return failure();
+      inputs.push_back(vec);
+    }
+    Value mask = makeAllTrueMask(loc, vecTy, rewriter);
+    StringRef kind = op.getKind();
+    Value result;
+
+#define BINARY_AVE(NAME, OP)                                                   \
+  if (kind == NAME) {                                                          \
+    if (inputs.size() != 2)                                                    \
+      return op.emitOpError(NAME " expects two operands");                     \
+    result = rewriter.create<hivmave::OP>(loc, vecTy, inputs[0], inputs[1],    \
+                                          mask)                                \
+                 .getResult();                                                 \
+  } else
+#define UNARY_AVE(NAME, OP)                                                    \
+  if (kind == NAME) {                                                          \
+    if (inputs.size() != 1)                                                    \
+      return op.emitOpError(NAME " expects one operand");                      \
+    result = rewriter.create<hivmave::OP>(loc, vecTy, inputs[0], mask)         \
+                 .getResult();                                                 \
+  } else
+#define SCALAR_AVE(NAME, OP)                                                   \
+  if (kind == NAME) {                                                          \
+    if (inputs.size() != 1 || !op.getScalarImms())                             \
+      return op.emitOpError(NAME " expects one operand and scalar_imms");      \
+    Value scalar = makeScalarConstant(                                                 \
+        loc, vecTy.getElementType(), (*op.getScalarImms())[0],      \
+        rewriter);                                                             \
+    if (!scalar)                                                               \
+      return op.emitOpError("unsupported scalar type for " NAME);              \
+    result = rewriter.create<hivmave::OP>(loc, vecTy, inputs[0], scalar, mask) \
+                 .getResult();                                                 \
+  } else
+
+    BINARY_AVE("add", VFAddOp)
+    BINARY_AVE("sub", VFSubOp)
+    BINARY_AVE("mul", VFMulOp)
+    BINARY_AVE("div", VFDivOp)
+    BINARY_AVE("max", VFMaxOp)
+    BINARY_AVE("min", VFMinOp)
+    BINARY_AVE("umax", VMaxUIOp)
+    BINARY_AVE("umin", VMinUIOp)
+    BINARY_AVE("and", VFAndOp)
+    BINARY_AVE("or", VFOrOp)
+    BINARY_AVE("xor", VFXorOp)
+    BINARY_AVE("mod", VFModOp)
+    BINARY_AVE("absdiff", VFAbsDiffOp)
+    BINARY_AVE("expdif", VFExpdifOp)
+    BINARY_AVE("prelu", VFPReluOp)
+    UNARY_AVE("abs", VFAbsOp)
+    UNARY_AVE("neg", VFNegOp)
+    UNARY_AVE("not", VFNotOp)
+    UNARY_AVE("relu", VFReluOp)
+    UNARY_AVE("sqrt", VFSqrtOp)
+    UNARY_AVE("exp", VFExpOp)
+    SCALAR_AVE("adds", VFAddsOp)
+    SCALAR_AVE("muls", VFMulsOp)
+    SCALAR_AVE("maxs", VFMaxsOp)
+    SCALAR_AVE("umaxs", VMaxsUIOp)
+    SCALAR_AVE("mins", VFMinsOp)
+    SCALAR_AVE("umins", VMinsUIOp)
+    SCALAR_AVE("lrelus", VFLRelusOp)
+    {
+      return op.emitOpError("unsupported tile.vop kind: ") << kind;
+    }
+
+#undef BINARY_AVE
+#undef UNARY_AVE
+#undef SCALAR_AVE
+
+    rewriter.replaceOp(op, result);
+    return success();
+  }
+};
+
+struct TileSimdScopeToScope : OpRewritePattern<tile::SimdScopeOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(tile::SimdScopeOp op,
+                                PatternRewriter &rewriter) const final {
+    MLIRContext *ctx = op.getContext();
+    auto scopeOp = rewriter.create<scope::ScopeOp>(op.getLoc(), TypeRange{});
+    SmallVector<NamedAttribute> attrs;
+    attrs.push_back(rewriter.getNamedAttr(
+        "hivm.tcore_type",
+        hivm::TCoreTypeAttr::get(ctx, hivm::TCoreType::VECTOR)));
+    attrs.push_back(rewriter.getNamedAttr("no_inline", rewriter.getUnitAttr()));
+    attrs.push_back(rewriter.getNamedAttr("outline", rewriter.getUnitAttr()));
+    attrs.push_back(
+        rewriter.getNamedAttr("vector_mode", rewriter.getStringAttr("vec")));
+    attrs.push_back(rewriter.getNamedAttr(
+        "hivm.func_core_type",
+        hivm::TFuncCoreTypeAttr::get(ctx, hivm::TFuncCoreType::AIV)));
+    attrs.push_back(rewriter.getNamedAttr(
+        "hivm.vf_mode",
+        hivm::VFModeAttr::get(ctx, hivm::VFMode::SIMD)));
+    attrs.push_back(
+        rewriter.getNamedAttr("hivm.vector_function", rewriter.getUnitAttr()));
+    scopeOp->setAttrs(attrs);
+
+    Region &src = op.getBody();
+    Region &dst = scopeOp.getRegion();
+    rewriter.inlineRegionBefore(src, dst, dst.end());
+    Block &entry = dst.front();
+    Operation *terminator = entry.getTerminator();
+    if (auto yield = dyn_cast<tile::YieldOp>(terminator)) {
+      rewriter.setInsertionPointToEnd(&entry);
+      rewriter.replaceOpWithNewOp<scope::ReturnOp>(yield);
+    }
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
+// =============================================================================
+// Explicit DMA routes (tile.dma)
+// =============================================================================
+
+static Attribute dmaParam(tile::DmaOp op, StringRef name) {
+  if (auto params = op.getParams())
+    return params->get(name);
+  return Attribute();
+}
+
+static std::optional<int64_t> dmaI64(tile::DmaOp op, StringRef name) {
+  if (auto attr = dmaParam(op, name))
+    if (auto intAttr = dyn_cast<IntegerAttr>(attr))
+      return intAttr.getInt();
+  return std::nullopt;
+}
+
+static bool dmaBool(tile::DmaOp op, StringRef name, bool fallback = false) {
+  if (auto attr = dmaParam(op, name))
+    if (auto boolAttr = dyn_cast<BoolAttr>(attr))
+      return boolAttr.getValue();
+  return fallback;
+}
+
+static std::string dmaString(tile::DmaOp op, StringRef name,
+                             StringRef fallback = "") {
+  if (auto attr = dmaParam(op, name))
+    if (auto strAttr = dyn_cast<StringAttr>(attr))
+      return strAttr.getValue().str();
+  return fallback.str();
+}
+
+static hivm::FixpipeDMAMode parseFixpipeDmaMode(StringRef mode) {
+  if (mode == "nz2nd" || mode == "NZ2ND")
+    return hivm::FixpipeDMAMode::NZ2ND;
+  if (mode == "nz2dn" || mode == "NZ2DN")
+    return hivm::FixpipeDMAMode::NZ2DN;
+  return hivm::FixpipeDMAMode::NZ2NZ;
+}
+
+static hivm::FixpipeDualDstMode parseDualDstMode(StringRef mode) {
+  if (mode == "row_split" || mode == "ROW_SPLIT")
+    return hivm::FixpipeDualDstMode::ROW_SPLIT;
+  if (mode == "column_split" || mode == "COLUMN_SPLIT")
+    return hivm::FixpipeDualDstMode::COLUMN_SPLIT;
+  return hivm::FixpipeDualDstMode::NO_DUAL;
+}
+
+static hivm::FixpipeSubBlock parseSubBlock(StringRef mode) {
+  if (mode == "sub_block_1" || mode == "SUB_BLOCK_1")
+    return hivm::FixpipeSubBlock::SUB_BLOCK_1;
+  return hivm::FixpipeSubBlock::SUB_BLOCK_0;
+}
+
+static hivm::FixpipePreQuantMode parsePreQuant(StringRef mode) {
+  if (mode == "f322f16" || mode == "F322F16")
+    return hivm::FixpipePreQuantMode::F322F16;
+  if (mode == "s322i8" || mode == "S322I8")
+    return hivm::FixpipePreQuantMode::S322I8;
+  if (mode == "qf322f32_pre" || mode == "QF322F32_PRE")
+    return hivm::FixpipePreQuantMode::QF322F32_PRE;
+  if (mode == "f322bf16" || mode == "F322BF16")
+    return hivm::FixpipePreQuantMode::F322BF16;
+  return hivm::FixpipePreQuantMode::NO_QUANT;
+}
+
+static hivm::FixpipePreReluMode parsePreRelu(StringRef mode) {
+  if (mode == "normal_relu" || mode == "NORMAL_RELU")
+    return hivm::FixpipePreReluMode::NORMAL_RELU;
+  if (mode == "leaky_relu" || mode == "LEAKY_RELU")
+    return hivm::FixpipePreReluMode::LEAKY_RELU;
+  if (mode == "p_relu" || mode == "P_RELU")
+    return hivm::FixpipePreReluMode::P_RELU;
+  return hivm::FixpipePreReluMode::NO_RELU;
+}
+
+struct TileDmaToHIVM : OpRewritePattern<tile::DmaOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(tile::DmaOp op,
+                                PatternRewriter &rewriter) const final {
+    Value src = getAsMemRef(op->getOperand(0), rewriter);
+    Value dst = getAsMemRef(op->getOperand(1), rewriter);
+    auto *ctx = op.getContext();
+    Location loc = op.getLoc();
+    StringRef route = op.getRoute();
+
+    if (route == "gm2ub") {
+      auto load = rewriter.create<hivm::LoadOp>(
+          loc, TypeRange{}, src, dst, hivm::PadModeAttr(), Value(), Value(),
+          Value());
+      auto policy = dmaString(op, "l2_cache_ctrl", "normal_fv");
+      if (policy == "normal_lv" || policy == "NORMAL_LV" ||
+          policy == "EvictLast")
+        load->setAttr("eviction_policy",
+                      hivm::EvictionPolicyAttr::get(
+                          ctx, hivm::EvictionPolicy::EvictLast));
+      else
+        load->setAttr("eviction_policy",
+                      hivm::EvictionPolicyAttr::get(
+                          ctx, hivm::EvictionPolicy::EvictFirst));
+    } else if (route == "ub2gm") {
+      rewriter.create<hivm::StoreOp>(loc, TypeRange{}, src, dst);
+    } else if (route == "gm2l1") {
+      auto nd2nz = rewriter.create<hivm::ND2NZOp>(
+          loc, TypeRange{}, src, dst, rewriter.getUnitAttr());
+      if (auto cache = dmaI64(op, "l2_cache_ctrl"))
+        nd2nz->setAttr("l2_cache_mode",
+                       rewriter.getI32IntegerAttr(static_cast<int32_t>(*cache)));
+    } else if (route == "gm2l1_mx") {
+      rewriter.create<hivm::LoadMXScaleOp>(
+          loc, Type(), src, dst, dmaBool(op, "is_transposed"));
+    } else if (route == "ub2l1") {
+      rewriter.create<hivm::CopyOp>(loc, TypeRange{}, src, dst);
+    } else if (route == "l1toub") {
+      auto copy = rewriter.create<hivm::L12UBOp>(loc, TypeRange{}, src, dst);
+      if (auto sub = dmaI64(op, "sub_block_idx"))
+        copy->setAttr("sub_block_idx", rewriter.getI64IntegerAttr(*sub));
+    } else if (route == "l1tobt") {
+      auto n = dmaI64(op, "n").value_or(0);
+      Value nIndex = rewriter.create<arith::ConstantIndexOp>(loc, n);
+      rewriter.create<hivm::L12BTOp>(loc, TypeRange{}, src, dst, nIndex);
+    } else if (route == "l1tol0") {
+      auto dstTy = dyn_cast<MemRefType>(dst.getType());
+      if (!dstTy)
+        return op.emitOpError("l1tol0 requires a shaped destination");
+      int64_t c0 = 256 / dstTy.getElementTypeBitWidth();
+      int64_t k = 0, m = 0;
+      auto spaceAttr = dyn_cast_or_null<hivm::AddressSpaceAttr>(
+          dstTy.getMemorySpace());
+      bool toL0A = spaceAttr &&
+                   spaceAttr.getAddressSpace() == hivm::AddressSpace::L0A;
+      if (dstTy.getRank() == 2) {
+        if (toL0A) {
+          m = dstTy.getDimSize(0);
+          k = dstTy.getDimSize(1);
+        } else {
+          k = dstTy.getDimSize(0);
+          m = dstTy.getDimSize(1);
+        }
+      } else if (dstTy.getRank() == 4) {
+        k = dstTy.getDimSize(0) * c0;
+        m = dstTy.getDimSize(1) * 16;
+      } else {
+        return op.emitOpError("l1tol0 requires a rank-2 or rank-4 destination");
+      }
+      OperationState state(loc, hivm::L12L0Op::getOperationName());
+      state.addOperands({src, dst});
+      state.addAttribute("k_part_idx", rewriter.getI64IntegerAttr(0));
+      state.addAttribute("k_part", rewriter.getI64IntegerAttr(k));
+      state.addAttribute("k_part_ceil", rewriter.getI64IntegerAttr(k));
+      state.addAttribute("k_part_loop", rewriter.getI64IntegerAttr(1));
+      state.addAttribute("k_part_actual", rewriter.getI64IntegerAttr(k));
+      state.addAttribute("m", rewriter.getI64IntegerAttr(m));
+      state.addAttribute("is_transposed",
+                         rewriter.getBoolAttr(dmaBool(op, "is_transposed")));
+      rewriter.create(state);
+    } else if (route == "l1togm") {
+      rewriter.create<hivm::NZ2NDOp>(loc, Type(), src, dst);
+    } else if (route == "l0ctogm" || route == "l0ctoub" ||
+               route == "l0ctol1") {
+      auto dmaMode =
+          parseFixpipeDmaMode(dmaString(op, "dma_mode", "nz2nz"));
+      auto dualMode =
+          parseDualDstMode(dmaString(op, "dual_dst_mode", "no_dual"));
+      auto subBlock =
+          parseSubBlock(dmaString(op, "sub_block_idx", "sub_block_0"));
+      auto preQuant =
+          parsePreQuant(dmaString(op, "pre_quant", "no_quant"));
+      auto preRelu = parsePreRelu(dmaString(op, "pre_relu", "no_relu"));
+      Value quantScale;
+      if (auto attr = dmaParam(op, "quant_scale"))
+        if (auto floatAttr = dyn_cast<FloatAttr>(attr))
+          quantScale = rewriter.create<arith::ConstantOp>(loc, floatAttr);
+      rewriter.create<hivm::FixpipeOp>(
+          loc, TypeRange{}, src, dst,
+          hivm::FixpipeDMAModeAttr::get(ctx, dmaMode),
+          hivm::FixpipeDualDstModeAttr::get(ctx, dualMode),
+          hivm::FixpipeSubBlockAttr::get(ctx, subBlock),
+          hivm::FixpipePreQuantModeAttr::get(ctx, preQuant),
+          hivm::FixpipePreReluModeAttr::get(ctx, preRelu),
+          rewriter.getBoolAttr(dmaBool(op, "channel_split", false)),
+          rewriter.getBoolAttr(dmaBool(op, "c0_pad_en", true)), quantScale);
+    } else {
+      return op.emitOpError("unsupported tile.dma route: ") << route;
+    }
+    rewriter.eraseOp(op);
+    return success();
+  }
+};
+
+// =============================================================================
 // Pass
 // =============================================================================
 namespace {
@@ -799,6 +1269,17 @@ void CommonIRToHIVMPass::runOnOperation() {
   APPLY_REWRITE_PATTERN(TileStoreTensorToHIVM);
   APPLY_REWRITE_PATTERN(TileLoadToHIVM);
   APPLY_REWRITE_PATTERN(TileStoreToHIVM);
+  APPLY_REWRITE_PATTERN(TileDmaToHIVM);
+
+  // Vector-register tier.  Producers are lowered before consumers so that a
+  // tile.vstore/tile.vop sees builtin vector values; the greedy driver retries
+  // a consumer if its producer has not been rewritten yet.
+  APPLY_REWRITE_PATTERN(TileVLoadToAVE);
+  APPLY_REWRITE_PATTERN(TileVOpToAVE);
+  APPLY_REWRITE_PATTERN(TileVStoreToAVE);
+  APPLY_REWRITE_PATTERN(TileVStoreMaskToAVE);
+  APPLY_REWRITE_PATTERN(TileSimdScopeToScope);
+
   APPLY_REWRITE_PATTERN(TileSetFlagToHIVM);
   APPLY_REWRITE_PATTERN(TileWaitFlagToHIVM);
   APPLY_REWRITE_PATTERN(TilePipeBarrierToHIVM);
