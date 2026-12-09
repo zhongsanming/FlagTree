@@ -808,17 +808,24 @@ struct TileLoadL1ToHIVM : OpRewritePattern<tile::LoadL1Op> {
             op, "load_l1 tile does not match the destination buffer");
 
     Location loc = op.getLoc();
+    SmallVector<Value> validLengths;
     Value offset = emitViewGeometry(rewriter, loc, info, op.getIndices(),
-                                    /*validLengths=*/nullptr);
+                                    &validLengths);
     Value gm = emitViewGmTile(rewriter, loc, info, offset);
+    // Restrict the GM source to its in-bounds prefix; the L1 tile is padded
+    // below so boundary blocks compute the same as full ones.
+    Value gmSub = emitPrefixSubview(rewriter, loc, gm, validLengths);
     Value dst = getAsMemRef(op.getDst(), rewriter);
     Value dst4D = tvFractalMemRef(tvFlattenMemRef(dst, rewriter), shape[0],
                                   shape[1], rewriter);
     if (!dst4D)
       return rewriter.notifyMatchFailure(
           op, "load_l1 destination is not fractal-aligned");
-    rewriter.create<hivm::ND2NZOp>(loc, TypeRange{}, gm, dst4D,
-                                   rewriter.getUnitAttr());
+    Value padValue = rewriter.create<arith::ConstantOp>(
+        loc, rewriter.getZeroAttr(dstTy.getElementType()));
+    rewriter.create<hivm::ND2NZOp>(loc, TypeRange{}, gmSub, dst4D,
+                                   rewriter.getUnitAttr(),
+                                   /*init_out_buffer=*/true, padValue);
     rewriter.eraseOp(op);
     return success();
   }

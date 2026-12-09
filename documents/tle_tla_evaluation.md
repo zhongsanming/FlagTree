@@ -13,6 +13,7 @@
 | `transpose_a` / `transpose_b` | green (fused + decomposed, multi-block) |
 | dtype coverage | green: f16/bf16/f32 inputs, f16/bf16/f32 drain |
 | K loop + `transpose_b` composition | green (`SZ=256, K=512`, B stored `[N,K]`) |
+| boundary (non-multiple) shapes | green in the decomposed path (padded L1 + valid-prefix store) |
 | L0C → UB + vector epilogue | green (f16/bf16, multiply epilogue) |
 | Richer vector epilogue (scale+bias+ReLU) | green |
 | FP4 quantization epilogue | blocked: no Ascend FP4 intrinsics in this tree |
@@ -80,6 +81,8 @@ Rough edges:
   buffer; the loop itself is written with `tile_pool(stages=2)`.
 - `tile_load_l1` takes tile-grid indices (`[pid_m, k // BK]`); the doc's
   `[pid_m * BM, k]` element form needs a strided view with traversal 1.
+- Boundary shapes work in the decomposed path only; the fused
+  `tile_cube_launch` has no view extents and remains aligned-only.
 - Tile buffers are flattened to 1-D memrefs internally; subviews are lowered
   back to 2-D views, which is invisible to users but constrains future tiling.
 - Debug builds: a plain `ninja` fails on CANN's new BMU dialect; use

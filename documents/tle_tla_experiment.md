@@ -1036,3 +1036,26 @@ So the explicit path already covers f16/bf16/f32 inputs and a float32 drain
 Composition: the decomposed K loop (2-stage pool, runtime `clear_accum`) with
 `transpose_b` (B stored `[N, K]`) computes `A @ B^T` correctly for
 `SZ=128/256, K=512` (`matmul_decomposed_tb_loop.py`, maxdiff 0.030/0.031).
+
+
+## Boundary (non-multiple) shapes (2026-12-09)
+
+The decomposed path now handles tiles that do not divide M/N/K.  In
+`TileLoadL1ToHIVM` the GM tile is restricted to its in-bounds prefix
+(`emitPrefixSubview` on the TensorView valid lengths) and the L1 stage is
+zero-padded through `nd2nz`'s `init_out_buffer` + `pad_value` operands.  With
+the padded stage the MMAD reads full tiles safely; partial M/N results are
+discarded by `tile_store`, which already writes only the valid prefix.
+
+Verified (`matmul_boundary.py`, `ceil` grid):
+
+    M=N=130 K=70   maxdiff 0.0143  allclose True
+    M=N=200 K=130  maxdiff 0.0154  allclose True
+    M=N=64  K=64   maxdiff 0.0078  allclose True (aligned regression)
+
+All other regressions stay green (decomposed K loop, TB loop, fused GM/UB,
+full geometry sweep).
+
+Note: the fused `tile_cube_launch` is still aligned-only - it takes raw GM
+pointers + offsets and has no view extents, so it cannot compute valid
+lengths.  Boundary support lives in the TensorView-based decomposed API.
