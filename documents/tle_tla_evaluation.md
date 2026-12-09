@@ -10,6 +10,7 @@
 | K > BK accumulation | green: 2-stage L1 pool + runtime `clear_accum` (K up to 1024) |
 | decomposed API (`tile_pool`/`tile_load_l1`/`tile_mmad`/`tile_fixpipe`) | green: K loop, UB drain, f16/bf16 |
 | tile geometry (`BM/BN` 32-128, `BK` 64-256) | green after the NZ block-order fix |
+| `transpose_a` / `transpose_b` | green (fused + decomposed, multi-block) |
 | L0C → UB + vector epilogue | green (f16/bf16, multiply epilogue) |
 | Richer vector epilogue (scale+bias+ReLU) | green |
 | FP4 quantization epilogue | blocked: no Ascend FP4 intrinsics in this tree |
@@ -144,7 +145,9 @@ is blocked by the K-accumulation issue.
   decomposed paths.  The earlier failures came from assuming
   `[M/16, N/16, 16, 16]` block order; NZ is `[N/16, M/16, 16, 16]`, which is
   byte-identical only for square tiles.
-- `transpose_a`/`transpose_b` are not implemented in the geometry yet.
+- `transpose_a`/`transpose_b` are now implemented in the geometry (transposed
+  operands are staged as `[K,M]` / `[N,K]`); verified in the fused and
+  decomposed paths.
 
 ## K > BK accumulation (resolved)
 

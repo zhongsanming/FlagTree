@@ -839,16 +839,23 @@ struct TileMmadToHIVM : OpRewritePattern<tile::MmadOp> {
     auto sB = stageBTy.getShape();
     if (sA.size() != 2 || sB.size() != 2)
       return rewriter.notifyMatchFailure(op, "mmad expects rank-2 tiles");
-    int64_t M = sA[0], K = sA[1], N = sB[1];
+    bool transA = op.getTransposeA().has_value();
+    bool transB = op.getTransposeB().has_value();
+    int64_t M = transA ? sA[1] : sA[0];
+    int64_t K = transA ? sA[0] : sA[1];
+    int64_t N = transB ? sB[0] : sB[1];
+    int64_t kFromB = transB ? sB[1] : sB[0];
+    if (K != kFromB)
+      return rewriter.notifyMatchFailure(op, "transpose stage K mismatch");
 
     Location loc = op.getLoc();
     auto unit = rewriter.getUnitAttr();
     Value sa4D = tvFractalMemRef(
-        tvFlattenMemRef(getAsMemRef(op.getStageA(), rewriter), rewriter), M, K,
-        rewriter);
+        tvFlattenMemRef(getAsMemRef(op.getStageA(), rewriter), rewriter),
+        sA[0], sA[1], rewriter);
     Value sb4D = tvFractalMemRef(
-        tvFlattenMemRef(getAsMemRef(op.getStageB(), rewriter), rewriter), K, N,
-        rewriter);
+        tvFlattenMemRef(getAsMemRef(op.getStageB(), rewriter), rewriter),
+        sB[0], sB[1], rewriter);
     if (!sa4D || !sb4D)
       return rewriter.notifyMatchFailure(op,
                                          "mmad tile is not fractal-aligned");
@@ -988,7 +995,15 @@ struct TileCubeLaunchToHIVM : OpRewritePattern<tile::CubeLaunchOp> {
     if (sA.size() != 2 || sB.size() != 2 || sC.size() != 2)
       return rewriter.notifyMatchFailure(op, "MMAD expects rank-2 tiles");
 
-    int64_t M = sA[0], K = sA[1], N = sB[1];
+    // Logical sizes; transposed operands are staged as [K, M] / [N, K].
+    bool transA = op.getTransposeA().has_value();
+    bool transB = op.getTransposeB().has_value();
+    int64_t M = transA ? sA[1] : sA[0];
+    int64_t K = transA ? sA[0] : sA[1];
+    int64_t N = transB ? sB[0] : sB[1];
+    int64_t kFromB = transB ? sB[1] : sB[0];
+    if (K != kFromB)
+      return rewriter.notifyMatchFailure(op, "transpose stage K mismatch");
     Type elemA = stageATy.getElementType();
     Type elemC = accTy.getElementType();
 
@@ -1053,13 +1068,13 @@ struct TileCubeLaunchToHIVM : OpRewritePattern<tile::CubeLaunchOp> {
           loc, tTy, mem, /*restrict=*/true, /*writable=*/writable);
     };
 
-    Value sa4D = fractalMem(flat(stageA), M, K);
-    Value sb4D = fractalMem(flat(stageB), K, N);
+    Value sa4D = fractalMem(flat(stageA), sA[0], sA[1]);
+    Value sb4D = fractalMem(flat(stageB), sB[0], sB[1]);
     Value c4D = fractalMem(flat(acc), M, N);
     if (!sa4D || !sb4D || !c4D)
       return rewriter.notifyMatchFailure(op, "MMAD tile not fractal-aligned");
-    Value aSrc2D = gmTile2D(a, M, K, op.getAOffset(), op.getLda());
-    Value bSrc2D = gmTile2D(b, K, N, op.getBOffset(), op.getLdb());
+    Value aSrc2D = gmTile2D(a, sA[0], sA[1], op.getAOffset(), op.getLda());
+    Value bSrc2D = gmTile2D(b, sB[0], sB[1], op.getBOffset(), op.getLdb());
 
     // Cube-side ND->NZ transfer into L1 (PIPE_MTE2), no UB staging.
     // The nd2nz template signature is (2-D GM src, 4-D NZ L1 dst).

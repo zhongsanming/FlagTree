@@ -997,3 +997,24 @@ Decomposed path with the same fix: `BK=64/128/256` all `allclose True`, and
 64x64 stay green.
 
 This removes the previous `BM=BN=BK=64` restriction entirely.
+
+
+## Transpose_a / transpose_b support (2026-12-09)
+
+The Cube lowering now honours the transpose flags in both the fused and
+decomposed paths.  A transposed operand is staged in its stored shape:
+
+- `transpose_a`: A is `[K, M]`, the L1 tile is `[BK, BM]`, GM offset is a
+  column offset (`pid_m*BM`), `lda = M`.
+- `transpose_b`: B is `[N, K]`, the L1 tile is `[BN, BK]`, GM offset is a row
+  offset (`pid_n*BN*K`), `ldb = K`.
+- The MMAD keeps the logical `real_m/real_k/real_n`, and the fractal views are
+  built over the stored `[K,M]` / `[N,K]` shapes.
+
+`matmul_transpose.py` (fused, 2x2 and single block, all four TA/TB
+combinations) and `matmul_decomposed_tb.py` (decomposed, B `[N,K]`, SZ=128 and
+256) are all `allclose True`.
+
+Pitfall for hand-written kernels: with `transpose_a` the A GM offset is a
+column offset (`pid_m*BM`), not `pid_m*BM*lda`; using the row stride there
+silently reads past the tile on multi-block grids.
