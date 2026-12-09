@@ -769,3 +769,18 @@ Python extension only provides `libdevice`/`float16`; the `fp4` hits in the
 tree are NVIDIA `nv_mma_shared_layout.fp4Padded` references.  An FP4 epilogue
 needs the `950DT-fp4` branch / toolchain support (FP4 type + quantizing
 vector intrinsics + Fixpipe/store support).
+
+
+## UB path timing variance / FP4 branch check (2026-12-09)
+
+- The 950DT used for these runs is shared (NPUs 0-3 run vLLM); repeated runs
+  of the same kernel vary by ~25-37 us.  An A/B of the UB path with and
+  without the epilogue gave 36.4 us (no-epi) vs 29.2 us (epi), i.e. the
+  variance dominates and the epilogue cost cannot be resolved here.
+  Functional results are stable; performance comparisons are indicative only
+  (vendor 25-28 us, fused GM 27-31 us, fused UB 29-36 us).
+- `zhongsanming/flir` branch `950DT-fp4-scale-fix` is only 2 commits ahead of
+  the base but implements `ScaleDotElemType::E2M1` (FP4 dot **inputs**), not
+  an Ascend FP4 **output quant** primitive.  No Ascend FP4 quantization
+  intrinsics exist in this tree, so the FP4 epilogue needs a different
+  toolchain/branch.
