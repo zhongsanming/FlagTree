@@ -548,3 +548,23 @@ Next options:
    needed for the UB/MIX experiments, which are not yet runnable anyway).
 2. Or rebase the custom NPUIR patches on the newer CANN source
    (`ff18b9eea`) so one compiler supports both.
+
+
+## Rebased onto CANN AscendNPU-IR ff18b9eea (2026-12-09)
+
+- Saved the local TLE patch from `efb714158`, then 3-way applied it onto CANN's
+  `ff18b9eea`.  Most hunks applied cleanly.  Two needed manual work:
+  - `HIVMDMAOps.cpp`: CANN added broadcast-axis handling to the copy shape
+    verifier; the resolution keeps that and also allows flat-vs-ND shapes with
+    equal element counts (the TLE relaxation).
+  - `PlanMemory.cpp` moved from `Transforms/regbase/` to `Transforms/`; the
+    unknown-op tolerance was ported to the new file.
+- Branch `tle-tla-principle` pushed to
+  `github.com/zhongsanming/FlagTree-AscendNPU-IR` (`b569e506c`).
+- FLIR TLE changes (tensor_view support + `cube_launch` dst relaxation) pushed
+  to `github.com/zhongsanming/flir` branch `tle-tla-principle` (`7b70e45`).
+- The FlagTree patch snapshot `third_party/ascend/patches/npuir-tle-compat.patch`
+  is regenerated as the diff `ff18b9eea..tle-tla-principle`.
+- Custom compiler rebuild from the rebased tree is in progress; the verified
+  runnable path remains the stock CANN compiler
+  (`TRITON_ASCEND_BISHENGIR=system`).
