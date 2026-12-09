@@ -820,7 +820,24 @@ struct TileCubeLaunchToHIVM : OpRewritePattern<tile::CubeLaunchOp> {
     if (!dTy)
       return rewriter.notifyMatchFailure(op, "Fixpipe dst must be a memref");
     if (!op.getSkipFixpipe().has_value()) {
-      Value dstView = gmTile2D(dst, M, N, op.getCOffset(), op.getLdc());
+      // GM drain (tile-addressed) or UB drain (single UB tile, vector epilogue).
+      bool dstIsUb = false;
+      if (auto as =
+              dyn_cast_or_null<hivm::AddressSpaceAttr>(dTy.getMemorySpace()))
+        dstIsUb = as.getAddressSpace() == hivm::AddressSpace::UB;
+      Value dstView;
+      if (dstIsUb) {
+        SmallVector<int64_t> shape{M, N};
+        SmallVector<int64_t> strides{N, 1};
+        auto layout = StridedLayoutAttr::get(ctx, /*offset=*/0, strides);
+        auto viewTy =
+            MemRefType::get(shape, dTy.getElementType(), layout,
+                            dTy.getMemorySpace());
+        dstView = rewriter.create<memref::ReinterpretCastOp>(
+            loc, viewTy, dst, 0, shape, strides);
+      } else {
+        dstView = gmTile2D(dst, M, N, op.getCOffset(), op.getLdc());
+      }
 
       auto preQuant = hivm::FixpipePreQuantMode::NO_QUANT;
       if (dTy.getElementType().isF16())

@@ -729,3 +729,26 @@ loop-carried synchronization), not a frontend tweak:
 - memref-C MMAD -> device-pipeline compile failure.
 
 Reverted to the verified `K=BK=64` configuration.
+
+
+## L0C -> UB + vector epilogue works (2026-12-09)
+
+- `tile_cube_launch` now detects a **UB destination** (`tile.buf` in UB) and
+  emits `hivm.hir.fixpipe ..._4d_to_2d_ubuf` instead of the GM drain.
+- `test/CommonIR/Ascend/tle_tla/matmul_fused_ub.py` runs the faithful path:
+  `nd2nz GM->L1 -> MMAD -> Fixpipe L0C->UB -> (tile_to_tensor) -> t * 2.0
+   vector epilogue -> TensorView store`.
+  - f16 (`128x128x64`): `maxdiff 0.0078125`, `allclose True`
+  - bf16: `maxdiff 0.125`, `allclose True`
+- The simple vector epilogue (multiply by 2) is handled by the MIX
+  split/VF outliner, unlike the K-loop `vadd` case: the Cube part
+  (nd2nz/MMAD/Fixpipe) and the Vector part (mul/TensorView store) split
+  cleanly.
+- Benchmark with the same epilogue (`512x512x64`, tile 64):
+  - fused-ub: 33.3 us, 1.008 TFLOPS
+  - vendor+epilogue: 25.1 us, 1.335 TFLOPS
+  - ratio 1.32: the UB hop and MIX split cost ~32% versus the direct
+    L0C->GM fused path (which is at vendor parity).
+
+Next: bias / activation / FP4 quantization on the UB tile, then a
+UB-path benchmark sweep.

@@ -8,7 +8,8 @@
 | explicit fused Cube primitive (`nd2nz` → `mmadL1` → `fixpipe`) | green for `K = BK` (64) |
 | multi-block M/N (offsets + leading dims) | green (`128x128x64`, 2x2 grid) |
 | K > BK accumulation | blocked (see below) |
-| L0C → UB / vector epilogue (FP4) | not started (needs MixCV) |
+| L0C → UB + vector epilogue | green (f16/bf16, multiply epilogue) |
+| FP4 quantization epilogue | not started |
 | custom NPUIR compiler rebased on CANN `ff18b9eea` | rebased, built, verified |
 | stock CANN compiler path | green (fallback / comparison) |
 
