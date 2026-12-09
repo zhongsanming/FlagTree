@@ -480,3 +480,36 @@ At this point the defect is below the IR and needs device-side tooling
 (msprof / CANN logs) or a minimal CANN-side reproduction of a standalone
 nd2nz + MMAD + Fixpipe kernel to compare against.  The TLE lowering itself
 produces the same IR shape as the proven vendor path.
+
+
+## Decoded device error: scalar instruction constraint (2026-12-09)
+
+Enabling CANN logging (`ASCEND_GLOBAL_LOG_LEVEL=1`,
+`ASCEND_SLOG_PRINT_TO_STDOUT=1`) decodes the failure:
+
+```
+errcode:(259) errorStr: The scalar instruction is abnormal.
+Possible cause: The parameter violates the instruction constraints,
+the binary version does not match, or the instruction is overwritten.
+subErrType: 0x4
+```
+
+So this is not a data-path fault but an invalid scalar-parameter instruction,
+i.e. the `set_mte2_nz_para` config emitted by the `nd2nz_half` template on A5.
+
+What was verified identical to the working vendor kernel:
+- `SET.CTRL`/`SBITSET0(60)`/`SBITSET1(48)` prologue,
+- nd2nz/mma/fixpipe descriptors and address spaces,
+- the template-derived values `n_tile_ceil = 64`, `c0_size`, `ndNum=1`,
+  `dstNzC0Stride=64`, `dstNzNStride=1`, `dstNzMatrixStride=1`,
+  `srcNdMatrixStride=0`.
+
+The only differing input is `srcDValue = gm->strides[0]` (row stride): 128 for
+the vendor's 64-wide tile inside a K=128 matrix, 64 for our full-matrix tile.
+Both are valid 16-bit values, so this does not explain a constraint violation
+by itself; it is the remaining candidate to test once the fused primitive
+carries the real GM leading dimension (currently it assumes a contiguous tile).
+
+Next: expose the GM leading dimension (or a tensor_view) in `tile_cube_launch`
+and retest with a non-full-width tile, and/or reproduce `nd2nz` standalone in a
+CANN sample to check the `set_mte2_nz_para` constraint.
