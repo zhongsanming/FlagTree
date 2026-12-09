@@ -401,7 +401,7 @@ index ea97d35a4..cc445a86c 100644
    RewritePatternSet patterns(&getContext());
    patterns.add<FlattenOpsRewritePattern>(patterns.getContext());
 diff --git a/bishengir/lib/Dialect/HIVM/Transforms/InferHIVMDataLayout.cpp b/bishengir/lib/Dialect/HIVM/Transforms/InferHIVMDataLayout.cpp
-index b47f23ff8..c919bbb9b 100644
+index b47f23ff8..8fa0740f7 100644
 --- a/bishengir/lib/Dialect/HIVM/Transforms/InferHIVMDataLayout.cpp
 +++ b/bishengir/lib/Dialect/HIVM/Transforms/InferHIVMDataLayout.cpp
 @@ -308,6 +308,9 @@ Value DataLayoutInferAndPropagateHelper::getValueAs(Value value,
@@ -424,11 +424,12 @@ index b47f23ff8..c919bbb9b 100644
    auto currentLayout = info.currentLayout.getDataLayout();
    auto targetLayout = info.targetLayout.getDataLayout();
    auto it =
-@@ -1664,6 +1670,15 @@ void InferHIVMDataLayoutPass::runOnOperation() {
+@@ -1664,6 +1670,16 @@ void InferHIVMDataLayoutPass::runOnOperation() {
    auto funcOp = getOperation();
    if (hacc::utils::isHost(funcOp))
      return;
-+  // TLE: explicit tile.cube_launch MMADs are already flat and carry M/K/N.
++  // TLE: explicit tile.cube_launch MMADs are already rank-4 fractal and carry
++  // M/K/N, so the layout inference is unnecessary and can mis-handle them.
 +  bool hasExplicitMmad = false;
 +  funcOp.walk([&](Operation *op) {
 +    if (op->getName().getStringRef() == "hivm.hir.mmadL1" &&

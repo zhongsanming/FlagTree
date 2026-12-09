@@ -431,3 +431,32 @@ full matrix) and the exact `dst_continuous`/strides convention the template
 expects.
 
 Vendor baseline remains green (`allclose True`).
+
+
+## Fused path: IR parity with the working vendor kernel (2026-12-09)
+
+Captured and diffed the final LLVM-dialect modules of the fused explicit path
+and the working vendor `tl.dot` path:
+
+- `nd2nz_half` call: identical signature (2-D GM src, 4-D L1 dst), identical
+  dst shape `[4,4,16,16]` and strides `[1024,256,16,1]`; src stride equals the
+  matrix K in both.
+- `mma_tile_half_to_float`: 46-parameter ABI in both; identical trailing
+  scalar/enum arguments; same L1/L0C pointers (`a_l1` at 0, `b_l1` at 8192,
+  `acc` at 0).
+- `fixpipe_..._4d_to_2d_gm`: same variant and operand address spaces
+  (`ptr<5>` L0C src, `ptr<1>` GM dst).
+- Kernel signature: same memref-descriptor expansion; the only difference is
+  the `tt.tensor_kind` attributes (used for device-print offset rewriting, not
+  the ABI).
+- Sync: same `SET.FLAG`/`WAIT.FLAG` pattern around the MTE2 copy and Cube op.
+
+Despite this parity the fused kernel still faults on device with
+`aicore exception` / `l1 error info: 0x8a00070000` at PC = base + 0x200, for
+both 64x64 and a single 16x16 tile. Re-enabling infer-layout for the explicit
+function did not change it (guard restored).
+
+Conclusion: the remaining defect is below the MLIR/LLVM IR level (device
+template/link or scheduling), not in the TLE lowering. Next debugging needs
+device tooling (msprof/CANN logs) or a focused CANN-side reproduction of a
+standalone nd2nz+MMAD+fixpipe kernel.
