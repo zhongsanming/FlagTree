@@ -1092,3 +1092,30 @@ API exposes the design's two explicit drains:
 `SZ=128/256, K=512`.  The GM drain writes a full `[BM, BN]` tile, so it is
 aligned-only (a boundary block would write past the matrix); boundary shapes
 must use the UB drain where `tile_store` masks the valid prefix.
+
+
+## Verbatim buffer-form accumulator now works (2026-12-09)
+
+The document's form
+
+    for k in tl.range(0, K, BK):
+        tile_load_l1(...)
+        tile_mmad(sa, sb, acc, clear_accum=(k == 0), real_m=BM, real_k=BK, real_n=BN)
+    tile_fixpipe(acc, c_ub)
+
+now works, without the user threading a tensor.  A pre-lowering rewrite in the
+TensorView pass turns the buffer form into the equivalent chain form:
+
+- find a `tile.fixpipe` whose source is an accumulator buffer and a matching
+  `tile.mmad` that writes it (dominating, or inside the enclosing `scf.for`);
+- rebuild the loop with an extra tensor iter_arg (fractal L0C type) and yield
+  the MMAD result;
+- feed the iter_arg back into the `tile.mmad` accumulator operand, so the
+  loop-carried value is the real accumulator and stays used (the MMAD was
+  previously DCE'd, which is why the post-loop fixpipe read uninitialized
+  memory);
+- point the `tile_fixpipe` at the loop result.
+
+Verified with `matmul_doc_form.py`: `K=64/128/512`, maxdiff 0.008-0.031,
+all `allclose True`.  All other regressions (chain form, GM drain, boundary,
+boundary+TB, fused GM/UB, transposes) stay green.

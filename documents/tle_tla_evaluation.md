@@ -15,6 +15,7 @@
 | K loop + `transpose_b` composition | green (`SZ=256, K=512`, B stored `[N,K]`) |
 | boundary (non-multiple) shapes | green in the decomposed path (padded L1 + valid-prefix store) |
 | decomposed drains | both: L0C->GM (aligned, direct) and L0C->UB (epilogue/boundary) |
+| verbatim buffer-form accumulator | green (automatic loop-carried rewrite) |
 | L0C → UB + vector epilogue | green (f16/bf16, multiply epilogue) |
 | Richer vector epilogue (scale+bias+ReLU) | green |
 | FP4 quantization epilogue | blocked: no Ascend FP4 intrinsics in this tree |
@@ -56,8 +57,10 @@ for k in range(BK, K, BK):
 tile_fixpipe(acc_t, c_ub)
 ```
 
-The `acc_t` chain is required: a post-loop `tile_fixpipe(acc_buffer, ...)`
-lowers to an unconnected `to_tensor` read of L0C and is rejected by codegen.
+The `acc_t` chain is optional now: the buffer form
+(`tile_mmad(..., acc, ...)` then `tile_fixpipe(acc, c_ub)`) is rewritten into
+this chain automatically (loop-carried accumulator + MMAD result feed-back),
+so the document's verbatim form works.
 
 ## User-friendliness
 
@@ -199,10 +202,9 @@ Double-buffered L1 (2 stages) is expressed as
 1. FP4 output quantization: the decomposed UB drain is ready, but this tree has
    no Ascend FP4 quant intrinsic, so it needs the vector-register layer plus a
    toolchain that exposes the convert.
-2. Verbatim buffer-form accumulator (`tile_mmad(...); tile_fixpipe(acc, ...)`):
-   it now compiles, but the unused MMAD result is never written back to the
-   accumulator buffer; fix needs a loop-carried accumulator or an in-place
-   buffer effect in the lowering/bufferization.
+2. Verbatim buffer-form accumulator: done (automatic loop-carried rewrite).
+   Remaining edge: a loop with multiple accumulator buffers/MMADs picks the
+   first match, which should be refined if that pattern is needed.
 3. Compiler-side K-loop pipelining (`tle.pipe`): a manual one-block-ahead
    prefetch is wrong without sync, and explicit `set_flag`/`wait_flag` around
    it faults against the auto-inserted sync.  The flag builders are fixed.

@@ -989,6 +989,91 @@ struct TileFixpipeToHIVM : OpRewritePattern<tile::FixpipeOp> {
   }
 };
 
+// The doc-style buffer form
+//   tile_mmad(..., acc, ...)   (result ignored)
+//   tile_fixpipe(acc, ...)
+// leaves the MMAD result unused, so it is dead and L0C is never written back.
+// Before lowering, thread the MMAD result through the enclosing K loop (or use
+// it directly when it dominates the fixpipe) so the fixpipe consumes the
+// accumulated value.
+static void threadTileBufferFixpipes(ModuleOp module, IRRewriter &rewriter) {
+  SmallVector<tile::MmadOp> mmads;
+  module.walk([&](tile::MmadOp op) { mmads.push_back(op); });
+  if (mmads.empty())
+    return;
+
+  SmallVector<tile::FixpipeOp> fixpipes;
+  module.walk([&](tile::FixpipeOp op) { fixpipes.push_back(op); });
+
+  for (auto fix : fixpipes) {
+    if (!isa<tile::BufType>(fix.getSrc().getType()))
+      continue;
+
+    tile::MmadOp producer;
+    scf::ForOp producerLoop;
+    for (auto mmad : mmads) {
+      if (mmad.getAcc() != fix.getSrc())
+        continue;
+      if (mmad->getBlock() == fix->getBlock() && mmad->isBeforeInBlock(fix)) {
+        producer = mmad;
+        break;
+      }
+      auto loop = mmad->getParentOfType<scf::ForOp>();
+      if (loop && loop->getBlock() == fix->getBlock() &&
+          loop->isBeforeInBlock(fix)) {
+        producer = mmad;
+        producerLoop = loop;
+        break;
+      }
+    }
+    if (!producer)
+      continue;
+    if (!producerLoop) {
+      fix.getSrcMutable().assign(producer->getResult(0));
+      continue;
+    }
+
+    Location loc = producerLoop.getLoc();
+    rewriter.setInsertionPoint(producerLoop);
+    auto empty = rewriter.create<tensor::EmptyOp>(
+        loc, cast<RankedTensorType>(producer->getResult(0).getType()),
+        ValueRange{});
+    SmallVector<Value> inits(producerLoop.getInitArgs());
+    inits.push_back(empty);
+    auto newLoop = rewriter.create<scf::ForOp>(
+        loc, producerLoop.getLowerBound(), producerLoop.getUpperBound(),
+        producerLoop.getStep(), inits);
+
+    Block &oldBody = producerLoop.getRegion().front();
+    Block &newBody = newLoop.getRegion().front();
+    IRMapping map;
+    for (unsigned i = 0; i < oldBody.getNumArguments(); ++i)
+      map.map(oldBody.getArgument(i), newBody.getArgument(i));
+    rewriter.setInsertionPointToStart(&newBody);
+    for (Operation &op : oldBody.without_terminator())
+      rewriter.clone(op, map);
+    // Feed the carried accumulator back into the MMAD: the loop-carried value
+    // becomes the real accumulator (placed in L0C) and stays used, so the
+    // lowering keeps the MMAD instead of DCE-ing it.
+    if (Operation *cloned = map.lookup(producer.getOperation())) {
+      if (auto clonedMmad = dyn_cast<tile::MmadOp>(cloned))
+        clonedMmad.getAccMutable().assign(
+            newBody.getArgument(oldBody.getNumArguments()));
+    }
+    SmallVector<Value> yields;
+    for (Value v : cast<scf::YieldOp>(oldBody.getTerminator()).getOperands())
+      yields.push_back(map.lookup(v));
+    yields.push_back(map.lookup(producer->getResult(0)));
+    rewriter.setInsertionPointToEnd(&newBody);
+    rewriter.create<scf::YieldOp>(loc, yields);
+
+    for (unsigned i = 0; i < producerLoop.getNumResults(); ++i)
+      producerLoop.getResult(i).replaceAllUsesWith(newLoop.getResult(i));
+    fix.getSrcMutable().assign(newLoop.getResult(newLoop.getNumResults() - 1));
+    producerLoop.erase();
+  }
+}
+
 struct TileCubeLaunchToHIVM : OpRewritePattern<tile::CubeLaunchOp> {
   using OpRewritePattern<tile::CubeLaunchOp>::OpRewritePattern;
 
@@ -1183,6 +1268,8 @@ struct CommonIRTensorViewToHIVMPass
       legalizeTvPtrSignature(func);
       legalizeCubeLaunchPtrArgs(func);
     });
+    IRRewriter rewriter(&getContext());
+    threadTileBufferFixpipes(getOperation(), rewriter);
     RewritePatternSet patterns(&getContext());
     patterns.add<TileLoadFromView, TileStoreToView, TileCubeLaunchToHIVM,
                  TileLoadL1ToHIVM, TileMmadToHIVM, TileFixpipeToHIVM>(
