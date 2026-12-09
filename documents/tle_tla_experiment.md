@@ -784,3 +784,36 @@ vector intrinsics + Fixpipe/store support).
   an Ascend FP4 **output quant** primitive.  No Ascend FP4 quantization
   intrinsics exist in this tree, so the FP4 epilogue needs a different
   toolchain/branch.
+
+
+## Doc re-read and alignment (2026-12-09)
+
+Re-reading `TLE_TLA原语兼容.md` shows the prototype differs from the target:
+
+- **Cube API**: the table's unified primitive is `tl.dot`; the full Tensor-core
+  example is explicit `tile_pool(stages=2)` + `tile_load_l1` + `tile_mmad`
+  (`clear_accum=(k==0)`, `real_m/k/n`) + `tile_fixpipe` + `tile_to_tensor` +
+  stock Triton epilogue.  Our `tile_cube_launch` is a fused convenience
+  wrapper; the decomposed API is not exposed.
+- **K loop**: the doc uses a runtime `tl.range`, a runtime `clear_accum`, and
+  two L1 stages.
+- **FP4**: the doc specifies a **vector-register IR layer**
+  (`tile.vreg`, `tile.vop`, `tile.vintrin`, `tile.vreg_region`,
+  `vload/vstore/vcvt/pack`), not just a quant intrinsic.
+- **Sync**: `tle.pipe` unification plus barrier/sync_all/mutex are not
+  implemented.
+
+Double-buffer experiment:
+
+- Implemented a 2-stage L1 ring as `tile_alloc([2*BM, BK], L1)` +
+  `tile_subview(..., [stage*BM, 0], ...)` with a runtime stage, a runtime
+  `clear_accum` (i1 `init` operand), and a runtime `tl.range` loop.
+- The frontend IR is correct, but `TileCubeLaunchToHIVM` does not lower
+  `tile.cube_launch` when `stage_a/b` are `tile.subview` results;
+  `CommonIRToHIVM` then fails.  (`TileSubviewToMemrefSubview` itself handles
+  dynamic offsets.)
+- Reverted to the verified `K=BK` configuration.
+
+Next: teach `TileCubeLaunchToHIVM` to accept subview stage operands (or lower
+subviews before the TV pass), then retry the doc's K loop; then expose the
+decomposed `tile_load_l1`/`tile_mmad`/`tile_fixpipe` API.
