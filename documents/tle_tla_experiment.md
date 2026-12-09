@@ -513,3 +513,38 @@ carries the real GM leading dimension (currently it assumes a contiguous tile).
 Next: expose the GM leading dimension (or a tensor_view) in `tile_cube_launch`
 and retest with a non-full-width tile, and/or reproduce `nd2nz` standalone in a
 CANN sample to check the `set_mte2_nz_para` constraint.
+
+
+## Breakthrough: fused path works with the stock CANN compiler (2026-12-09)
+
+Switching only the device compiler to the **stock CANN `bishengir-compile`**
+(CANN 9.3.0.P257) makes the fused all-Cube kernel run correctly:
+
+```
+SZ 64  allclose True
+SZ 128 allclose True
+SZ 256 allclose True   (maxdiff 0.001953125 at 64)
+```
+
+The vendor `tl.dot` baseline is also green under the stock compiler
+(`maxdiff 0.015625`, `allclose True`).
+
+So the TLE fused lowering (`nd2nz` GM->L1, `mmadL1`, `fixpipe` L0C->GM) is
+correct.  The `set_mte2_nz_para` scalar-instruction fault is produced by the
+**custom vendored AscendNPU-IR build** (`efb714158`), not by CANN 9.3
+(`ff18b9eea`).  Likely a template/codegen difference in the nd2nz path.
+
+Backend support:
+
+- New env switch `TRITON_ASCEND_BISHENGIR=system` in
+  `third_party/ascend/backend/utils.py` selects the CANN-installed
+  `bishengir-compile` from `PATH` instead of the bundled payload build.
+- The fused example is
+  `test/CommonIR/Ascend/tle_tla/matmul_fused_cube.py`.
+
+Next options:
+
+1. Use the stock compiler for regbase/A5 by default (the custom build is only
+   needed for the UB/MIX experiments, which are not yet runnable anyway).
+2. Or rebase the custom NPUIR patches on the newer CANN source
+   (`ff18b9eea`) so one compiler supports both.
