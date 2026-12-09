@@ -1059,3 +1059,22 @@ full geometry sweep).
 Note: the fused `tile_cube_launch` is still aligned-only - it takes raw GM
 pointers + offsets and has no view extents, so it cannot compute valid
 lengths.  Boundary support lives in the TensorView-based decomposed API.
+
+
+## Boundary + transpose composition, and the buffer-form accumulator revisited
+
+`matmul_boundary_tb.py` combines non-multiple shapes, `transpose_b`
+(B `[N,K]`) and the K loop: `SZ=130 K=130` and `SZ=200 K=70` are both
+`allclose True`, so the padded-load boundary support composes with transposes.
+
+Re-tested the document's verbatim accumulator form
+(`tile_mmad(sa, sb, acc, ...)` with the result unassigned, then
+`tile_fixpipe(acc, c_ub)`).  After the recent lowering fixes it now *compiles*
+(the old "read before first write" from PlanMemory is gone), but the result is
+wrong even for a single K block (maxdiff ~49).  Cause: the MMAD result is
+unused, so bufferization does not write the L0C outs tensor back into the
+`acc` memref; the post-loop `to_tensor(acc)` reads an uninitialized buffer.
+The tensor-chain form (`acc_t = tile_mmad(...)`, `tile_fixpipe(acc_t, ...)`)
+is still required.  A compiler-side fix would need the MMAD lowering to
+materialize its result back into the accumulator buffer when the result is
+unused (or a real in-place buffer effect).
