@@ -708,3 +708,24 @@ Proper fix: build FlagTree against the same LLVM as NPUIR, or generate all
 NPUIR dialect headers inside the FlagTree build (and add the BMU/TensorView
 tablegen targets there).  Until then `ninja libtriton.so` is the supported
 target.  Re-running CMake restores a polluted build directory.
+
+
+## K-loop: memref-C attempt (2026-12-09)
+
+To get true in-place L0C accumulation (avoid the `vadd` decomposition), the
+lowering was changed to pass the accumulator as a **memref** (`TypeRange{}`,
+zero-result MMAD) and read the Fixpipe from a tensor view of that buffer.
+This fails in `ConvertLinalgIRToBinary` even for the single-tile `K=BK=64`
+case; the device pipeline expects the tensor-result MMAD form.
+
+Combined with the earlier attempts, K>BK is now known to need a dedicated
+NPUIR accumulate design (a supported in-place L0C accumulate mode with
+loop-carried synchronization), not a frontend tweak:
+
+- static unroll + `init=false` -> `hivm.hir.vadd` (MIX) + DCE of the
+  fixpipe-less first MMAD,
+- runtime loop + dynamic `init` -> wrong results / K=512 device fault,
+- in-loop `tile_cube_wait` -> no change,
+- memref-C MMAD -> device-pipeline compile failure.
+
+Reverted to the verified `K=BK=64` configuration.
