@@ -752,3 +752,20 @@ Reverted to the verified `K=BK=64` configuration.
 
 Next: bias / activation / FP4 quantization on the UB tile, then a
 UB-path benchmark sweep.
+
+
+## Richer vector epilogue on UB (2026-12-09)
+
+`matmul_fused_epilogue.py` runs `t = max(2 * tile + 1, 0)` on the UB tile:
+
+- f16: `maxdiff 0.03125`, `allclose True`
+- bf16: `maxdiff 0.25`, `allclose True`
+
+So the UB path supports multi-op vector epilogues (scale, bias, ReLU), not
+just a single multiply.
+
+FP4 status: this tree has no Ascend FP4 quantization intrinsics.  The CANN
+Python extension only provides `libdevice`/`float16`; the `fp4` hits in the
+tree are NVIDIA `nv_mma_shared_layout.fp4Padded` references.  An FP4 epilogue
+needs the `950DT-fp4` branch / toolchain support (FP4 type + quantizing
+vector intrinsics + Fixpipe/store support).

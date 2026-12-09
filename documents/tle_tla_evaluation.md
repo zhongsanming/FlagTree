@@ -9,7 +9,8 @@
 | multi-block M/N (offsets + leading dims) | green (`128x128x64`, 2x2 grid) |
 | K > BK accumulation | blocked (see below) |
 | L0C → UB + vector epilogue | green (f16/bf16, multiply epilogue) |
-| FP4 quantization epilogue | not started |
+| Richer vector epilogue (scale+bias+ReLU) | green |
+| FP4 quantization epilogue | blocked: no Ascend FP4 intrinsics in this tree |
 | custom NPUIR compiler rebased on CANN `ff18b9eea` | rebased, built, verified |
 | stock CANN compiler path | green (fallback / comparison) |
 
@@ -132,7 +133,8 @@ correct loop-carried L1/L0C WAR/RAW sync.
 ## Next steps (priority)
 
 1. Fix the K accumulation (Cube-only accumulate + loop sync) → K=512 benchmark.
-2. Add the UB drain + a simple vector epilogue test (then FP4).
+2. UB drain + vector epilogue: done (scale/bias/ReLU); FP4 needs toolchain
+   support (no Ascend FP4 quant intrinsics in this tree).
 3. Add bf16/transpose/non-multiple-of-16 robustness tests.
 4. Tile-size and multi-buffer tuning; compare against the vendor path at
    larger shapes.
