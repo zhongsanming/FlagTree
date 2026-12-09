@@ -5,7 +5,7 @@
 | item | state |
 |---|---|
 | vendor `tl.dot` + TensorView store baseline | green (`maxdiff 0.015625`, `allclose True`) |
-| explicit fused Cube primitive (`nd2nz` → `mmadL1` → `fixpipe`) | green for `K = BK` (64) |
+| explicit fused Cube primitive (`nd2nz` → `mmadL1` → `fixpipe`) | green, including a K loop (`matmul_pool`) |
 | multi-block M/N (offsets + leading dims) | green (`128x128x64`, 2x2 grid; `256x256x512`) |
 | K > BK accumulation | green: 2-stage L1 pool + runtime `clear_accum` (K up to 1024) |
 | decomposed API (`tile_pool`/`tile_load_l1`/`tile_mmad`/`tile_fixpipe`) | green: K loop, UB drain, f16/bf16 |
@@ -196,15 +196,18 @@ Double-buffered L1 (2 stages) is expressed as
 
 ## Next steps (priority)
 
-1. Software-pipeline the decomposed K loop.  A one-block-ahead prefetch is
-   wrong without sync, and explicit `tile.set_flag`/`wait_flag` around it
-   faults (interaction with the compiler-inserted sync); this needs a
-   compiler-level pipeline / `tle.pipe` integration rather than user flags.
-   The `set_flag`/`wait_flag` builders were fixed (they stored the wrong
-   attribute type).
-2. UB drain + vector epilogue: done (scale/bias/ReLU); FP4 needs the
-   vector-register layer / toolchain support.
-3. Add transpose/non-multiple-of-16 robustness tests.
-4. Multi-buffer `nd2nz` + software pipelining inside the K loop (the loop is
-   currently serialized: load -> mmad -> fixpipe each step).
-5. Finish the BMU build integration so a plain `ninja` is green.
+1. FP4 output quantization: the decomposed UB drain is ready, but this tree has
+   no Ascend FP4 quant intrinsic, so it needs the vector-register layer plus a
+   toolchain that exposes the convert.
+2. Verbatim buffer-form accumulator (`tile_mmad(...); tile_fixpipe(acc, ...)`):
+   it now compiles, but the unused MMAD result is never written back to the
+   accumulator buffer; fix needs a loop-carried accumulator or an in-place
+   buffer effect in the lowering/bufferization.
+3. Compiler-side K-loop pipelining (`tle.pipe`): a manual one-block-ahead
+   prefetch is wrong without sync, and explicit `set_flag`/`wait_flag` around
+   it faults against the auto-inserted sync.  The flag builders are fixed.
+4. Fused-path boundary support: the fused op has no M/N/K extents; it would
+   need extents plus a partial-tile Fixpipe destination.
+5. Build hygiene: finish the BMU integration so a plain `ninja` is green, and
+   expose `tv.make_strided_view` for the doc's element-index
+   `tile_load_l1(a_view, [pid_m*BM, k], ...)` form.
