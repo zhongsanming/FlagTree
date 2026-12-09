@@ -552,25 +552,35 @@ void init_tle_dsa_ir(py::module &&m) {
       .def("create_tile_set_flag",
            [](TritonOpBuilder &self, int64_t producer, int64_t consumer,
               int64_t event) -> void {
+             auto *ctx = self.getBuilder().getContext();
              self.create<mlir::triton::tile::SetFlagOp>(
-                 static_cast<mlir::triton::tile::Pipe>(producer),
-                 static_cast<mlir::triton::tile::Pipe>(consumer),
-                 static_cast<mlir::triton::tile::EventID>(event));
+                 mlir::triton::tile::PipeAttr::get(
+                     ctx, static_cast<mlir::triton::tile::Pipe>(producer)),
+                 mlir::triton::tile::PipeAttr::get(
+                     ctx, static_cast<mlir::triton::tile::Pipe>(consumer)),
+                 mlir::triton::tile::EventIDAttr::get(
+                     ctx, static_cast<mlir::triton::tile::EventID>(event)));
            })
       // tile.wait_flag
       .def("create_tile_wait_flag",
            [](TritonOpBuilder &self, int64_t producer, int64_t consumer,
               int64_t event) -> void {
+             auto *ctx = self.getBuilder().getContext();
              self.create<mlir::triton::tile::WaitFlagOp>(
-                 static_cast<mlir::triton::tile::Pipe>(producer),
-                 static_cast<mlir::triton::tile::Pipe>(consumer),
-                 static_cast<mlir::triton::tile::EventID>(event));
+                 mlir::triton::tile::PipeAttr::get(
+                     ctx, static_cast<mlir::triton::tile::Pipe>(producer)),
+                 mlir::triton::tile::PipeAttr::get(
+                     ctx, static_cast<mlir::triton::tile::Pipe>(consumer)),
+                 mlir::triton::tile::EventIDAttr::get(
+                     ctx, static_cast<mlir::triton::tile::EventID>(event)));
            })
       // tile.pipe_barrier
       .def("create_tile_pipe_barrier",
            [](TritonOpBuilder &self, int64_t pipe) -> void {
+             auto *ctx = self.getBuilder().getContext();
              self.create<mlir::triton::tile::PipeBarrierOp>(
-                 static_cast<mlir::triton::tile::Pipe>(pipe));
+                 mlir::triton::tile::PipeAttr::get(
+                     ctx, static_cast<mlir::triton::tile::Pipe>(pipe)));
            })
       // tile.gm_offset — result pointer type matches the base
       .def("create_tile_gm_offset",

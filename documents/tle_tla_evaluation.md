@@ -185,9 +185,12 @@ Double-buffered L1 (2 stages) is expressed as
 
 ## Next steps (priority)
 
-1. Software-pipeline the decomposed K loop (double-buffer `nd2nz` against
-   `mmad`) to close the ~11% gap to fused/vendor; add cross-pipe sync
-   (`tle.pipe` / barrier) as needed.
+1. Software-pipeline the decomposed K loop.  A one-block-ahead prefetch is
+   wrong without sync, and explicit `tile.set_flag`/`wait_flag` around it
+   faults (interaction with the compiler-inserted sync); this needs a
+   compiler-level pipeline / `tle.pipe` integration rather than user flags.
+   The `set_flag`/`wait_flag` builders were fixed (they stored the wrong
+   attribute type).
 2. UB drain + vector epilogue: done (scale/bias/ReLU); FP4 needs the
    vector-register layer / toolchain support.
 3. Add transpose/non-multiple-of-16 robustness tests.

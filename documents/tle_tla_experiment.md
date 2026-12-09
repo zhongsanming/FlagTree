@@ -943,3 +943,30 @@ paths (`SZ=128 K=512`, maxdiff ~200), while `BK=64` is correct.  The fused and
 decomposed timings move together (BK=64: 28.7 vs 26.1 us; BK=256: 35.2 vs
 28.3 us), so the K-tile limit comes from the shared `nd2nz`/fractal geometry,
 not from the decomposition.  Keep `BK=64` for now.
+
+
+## K-loop prefetch and sync-flag findings (2026-12-09)
+
+Tried to close the decomposed-vs-fused gap with manual double buffering:
+
+- One-block-ahead prefetch (`load k+BK` into the other pool stage while the
+  MMAD computes `k`), 2 and 3 stages, without explicit flags: numerically
+  wrong (maxdiff 42-58 at K=512).  The next load overwrites a stage the
+  previous MMAD may still be reading (WAR), and it was sometimes faster,
+  confirming the race.
+- Added per-stage `tile.set_flag`/`tile.wait_flag` around the prefetch and the
+  MMAD (`MTE2 -> M` for the load, `M -> MTE2` for the release).  This exposed
+  a real frontend bug: the builders passed C++ enum values to the op, which
+  stored `IntegerAttr` while the accessors expect `PipeAttr`/`EventIDAttr`
+  (`cast<EventIDAttr>(IntegerAttr)` assertion).  Fixed in `tle_ir.cc` by
+  building the proper enum attributes for set_flag/wait_flag/pipe_barrier.
+- With the attribute fix the kernel reaches the device, but the explicitly
+  flagged prefetch still faults (aicore error, L1 error).  The explicit flags
+  interact with the compiler-inserted MTE2/Cube synchronization (duplicate or
+  unbalanced events).
+
+Conclusion: user-level prefetch needs compiler-visible pipeline integration
+(the doc's `tle.pipe` unification), not flags layered on top of the automatic
+sync pass.  Until then the serialized decomposed loop is the correct form and
+`tile_cube_launch` stays the fast path.  The sync builders are now usable for
+future work.
