@@ -1847,7 +1847,8 @@ void TritonToLinalgPass::runOnOperation() {
   });
   moduleOp.walk([&](Operation *op) {
     if (isa<triton::DotOp, triton::DotScaledOp, triton::ascend::DotOp,
-            hfusion::Conv1DOp, hfusion::Conv2DOp>(op)) {
+            hfusion::Conv1DOp, hfusion::Conv2DOp, hivm::MmadL1Op,
+            hivm::FixpipeOp, hivm::ND2NZOp>(op)) {
       existDot = true;
       return WalkResult::interrupt();
     }

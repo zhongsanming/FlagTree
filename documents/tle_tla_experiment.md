@@ -406,3 +406,28 @@ from the real pipeline instead).
 
 Vendor baseline re-verified after these changes: `maxdiff 0.015625`,
 `allclose True`.
+
+
+## Fused path now executes on the Cube core (2026-12-09)
+
+Two more fixes moved the fused path from "wrong core" to "device-side L1
+fault":
+
+1. `mix_mode` was inferred as `aiv` because `existDot` in
+   `TritonToLinalgPass.cpp` only looked for `tl.dot`/custom cube ops.  It now
+   also recognizes `hivm::MmadL1Op`, `hivm::FixpipeOp`, `hivm::ND2NZOp`, so the
+   kernel is tagged `mix` and the runtime selects the Cube core.  The failure
+   changed from `vector core exception` to `aicore exception`, confirming the
+   routing fix.
+2. The nd2nz template is registered as `ND2NZ(gm, cbuf, 2, 4, T)`: a 2-D GM
+   source and a 4-D NZ L1 destination.  The lowering now builds a 2-D
+   contiguous GM tile view and a 4-D fractal L1 view for the transfer.
+
+Remaining: the kernel faults early on the Cube with `l1 error info:
+0x8a00070000` (aicore exception, PC = base + 0x200), i.e. during the first
+nd2nz.  Next suspects: the GM tile leading dimension (we assume a contiguous
+tile, stride = tile width, so this is only correct when the tile spans the
+full matrix) and the exact `dst_continuous`/strides convention the template
+expects.
+
+Vendor baseline remains green (`allclose True`).

@@ -744,10 +744,8 @@ struct TileCubeLaunchToHIVM : OpRewritePattern<tile::CubeLaunchOp> {
           ArrayRef<int64_t>{1});
     };
 
-    // Fractal (NZ) view over a flat native buffer.  The MMAD template consumes
-    // rank-4 L1/L0C memrefs; nd2nz writes the same buffer in NZ order.
-    auto fractalView = [&](Value flatMem, int64_t rows, int64_t cols,
-                           bool writable) -> Value {
+    // Rank-4 fractal (NZ) memref view over a flat native buffer.
+    auto fractalMem = [&](Value flatMem, int64_t rows, int64_t cols) -> Value {
       constexpr int64_t blk = 16;
       if (rows % blk || cols % blk)
         return Value();
@@ -759,29 +757,45 @@ struct TileCubeLaunchToHIVM : OpRewritePattern<tile::CubeLaunchOp> {
       auto viewTy =
           MemRefType::get(shape, mt.getElementType(), layout,
                           mt.getMemorySpace());
-      Value view = rewriter.create<memref::ReinterpretCastOp>(
+      return rewriter.create<memref::ReinterpretCastOp>(
           loc, viewTy, flatMem, 0, shape, strides);
-      auto tTy = RankedTensorType::get(shape, mt.getElementType());
+    };
+    // 2-D contiguous view of a single GM tile.
+    auto gmTile2D = [&](Value mem, int64_t rows, int64_t cols) -> Value {
+      auto mt = cast<MemRefType>(mem.getType());
+      SmallVector<int64_t> shape{rows, cols};
+      SmallVector<int64_t> strides{cols, 1};
+      auto layout = StridedLayoutAttr::get(ctx, /*offset=*/0, strides);
+      auto viewTy =
+          MemRefType::get(shape, mt.getElementType(), layout,
+                          mt.getMemorySpace());
+      return rewriter.create<memref::ReinterpretCastOp>(
+          loc, viewTy, mem, 0, shape, strides);
+    };
+    auto asTensor = [&](Value mem, bool writable) -> Value {
+      auto mt = cast<MemRefType>(mem.getType());
+      auto tTy = RankedTensorType::get(mt.getShape(), mt.getElementType());
       return rewriter.create<bufferization::ToTensorOp>(
-          loc, tTy, view, /*restrict=*/true, /*writable=*/writable);
+          loc, tTy, mem, /*restrict=*/true, /*writable=*/writable);
     };
 
-    Value aFlat = flat(a);
-    Value bFlat = flat(b);
-    Value saFlat = flat(stageA);
-    Value sbFlat = flat(stageB);
-    Value cFlat = flat(acc);
+    Value sa4D = fractalMem(flat(stageA), M, K);
+    Value sb4D = fractalMem(flat(stageB), K, N);
+    Value c4D = fractalMem(flat(acc), M, N);
+    if (!sa4D || !sb4D || !c4D)
+      return rewriter.notifyMatchFailure(op, "MMAD tile not fractal-aligned");
+    Value aSrc2D = gmTile2D(a, M, K);
+    Value bSrc2D = gmTile2D(b, K, N);
 
     // Cube-side ND->NZ transfer into L1 (PIPE_MTE2), no UB staging.
+    // The nd2nz template signature is (2-D GM src, 4-D NZ L1 dst).
     auto unit = rewriter.getUnitAttr();
-    rewriter.create<hivm::ND2NZOp>(loc, TypeRange{}, aFlat, saFlat, unit);
-    rewriter.create<hivm::ND2NZOp>(loc, TypeRange{}, bFlat, sbFlat, unit);
+    rewriter.create<hivm::ND2NZOp>(loc, TypeRange{}, aSrc2D, sa4D, unit);
+    rewriter.create<hivm::ND2NZOp>(loc, TypeRange{}, bSrc2D, sb4D, unit);
 
-    Value aView = fractalView(saFlat, M, K, /*writable=*/false);
-    Value bView = fractalView(sbFlat, K, N, /*writable=*/false);
-    Value cView = fractalView(cFlat, M, N, /*writable=*/true);
-    if (!aView || !bView || !cView)
-      return rewriter.notifyMatchFailure(op, "MMAD tile not fractal-aligned");
+    Value aView = asTensor(sa4D, /*writable=*/false);
+    Value bView = asTensor(sb4D, /*writable=*/false);
+    Value cView = asTensor(c4D, /*writable=*/true);
 
     Value init = rewriter.create<arith::ConstantIntOp>(
         loc, op.getInit().has_value() ? 1 : 0, 1);
