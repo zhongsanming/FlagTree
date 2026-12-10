@@ -525,9 +525,13 @@ def _get_bishengir_opt_path() -> str:
 
 
 def _get_npucompiler_path() -> str:
-    payload_tool = _get_bishengir_payload_tool("bishengir-compile")
-    if payload_tool is not None:
-        return payload_tool
+    # TRITON_ASCEND_BISHENGIR=system selects the CANN-installed
+    # bishengir-compile instead of the bundled payload build.  The fused TLE
+    # Cube path currently needs the stock compiler.
+    if os.environ.get("TRITON_ASCEND_BISHENGIR", "").lower() != "system":
+        payload_tool = _get_bishengir_payload_tool("bishengir-compile")
+        if payload_tool is not None:
+            return payload_tool
     env = os.environ.copy()
     path = shutil.which("bishengir-compile")
     if path is None:

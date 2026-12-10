@@ -1,5 +1,9 @@
 add_triton_library(CommonIRToHIVM
   CommonIRToHIVM.cpp
+  TensorViewAccessAnalysis.cpp
+  TensorViewStrategy.cpp
+  TensorViewLowering.cpp
+  TensorViewToHIVM.cpp
   ReduceSumStrengthPass.cpp
 
   DEPENDS
@@ -7,6 +11,7 @@ add_triton_library(CommonIRToHIVM
 
   LINK_LIBS
   CommonIRIR
+  TensorViewIR
   BiShengIRHIVMDialect
   MLIRIR
   MLIRPass
@@ -18,3 +23,5 @@ add_triton_library(CommonIRToHIVM
   MLIRBufferizationDialect
   MLIRArithDialect
 )
+
+add_dependencies(CommonIRToHIVM TensorViewIR TensorViewAttrsIncGen)

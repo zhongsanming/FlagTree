@@ -126,12 +126,14 @@ static hivm::AddressSpace mapMemSpaceToHIVM(tile::MemorySpace tileSpace) {
 }
 
 static MemRefType convertBufToMemRef(tile::BufType bufTy) {
-  auto shape = bufTy.getShape();
+  int64_t numElements = 1;
+  for (auto dim : bufTy.getShape())
+    numElements *= dim;
   auto elemTy = bufTy.getElementType();
   auto space = bufTy.getMemorySpace();
   auto *ctx = elemTy.getContext();
   return MemRefType::get(
-      llvm::SmallVector<int64_t>(shape), elemTy, MemRefLayoutAttrInterface{},
+      {numElements}, elemTy, MemRefLayoutAttrInterface{},
       hivm::AddressSpaceAttr::get(ctx, mapMemSpaceToHIVM(space)));
 }
 
@@ -198,6 +200,8 @@ static bool isTensorOfPointer(Type ty) {
   return rankedTy && isa<triton::PointerType>(rankedTy.getElementType());
 }
 
+static Value flattenTileCopyOperand(Value mem, PatternRewriter &rewriter);
+
 static void lowerScatteredLoad(tile::CopyOp op, Value ptr, Value buf,
                                PatternRewriter &rewriter) {
   Location loc = op.getLoc();
@@ -210,8 +214,9 @@ static void lowerScatteredLoad(tile::CopyOp op, Value ptr, Value buf,
   Value mem = rewriter.create<bufferization::ToBufferOp>(
       loc, MemRefType::get(ty.getShape(), ty.getElementType()), loaded);
 
-  rewriter.create<hivm::CopyOp>(loc, TypeRange{}, mem,
-                                getAsMemRef(buf, rewriter));
+  rewriter.create<hivm::CopyOp>(
+      loc, TypeRange{}, flattenTileCopyOperand(mem, rewriter),
+      flattenTileCopyOperand(getAsMemRef(buf, rewriter), rewriter));
   rewriter.eraseOp(op);
 }
 
@@ -289,6 +294,31 @@ struct TileSubviewToMemrefSubview : public OpRewritePattern<tile::SubViewOp> {
     Value sourceMemRef = getAsMemRef(op.getOperand(0), rewriter);
     auto sourceMemRefType = mlir::cast<MemRefType>(sourceMemRef.getType());
 
+    // tile buffers are stored in flattened (1-D) memrefs.  A subview of a
+    // multi-dimensional tile therefore needs the original buffer shape to
+    // form a legal memref.subview: re-view the flat buffer with the tile's
+    // rank and row-major strides first.
+    if (auto bufTy = dyn_cast<tile::BufType>(op.getOperand(0).getType())) {
+      auto shape = bufTy.getShape();
+      if (sourceMemRefType.getRank() != static_cast<int64_t>(shape.size()) &&
+          sourceMemRefType.getRank() == 1) {
+        SmallVector<int64_t> strides(shape.size(), 1);
+        for (int i = static_cast<int>(shape.size()) - 2; i >= 0; --i)
+          strides[i] = strides[i + 1] * shape[i + 1];
+        auto viewTy = MemRefType::get(shape, bufTy.getElementType(),
+                                       MemRefLayoutAttrInterface{},
+                                       sourceMemRefType.getMemorySpace());
+        sourceMemRef = rewriter.create<memref::ReinterpretCastOp>(
+            op.getLoc(), viewTy, sourceMemRef, 0, shape, strides);
+        sourceMemRefType = viewTy;
+      }
+    }
+
+    if (sourceMemRefType.getRank() !=
+        static_cast<int64_t>(op.getOffsets().size()))
+      return rewriter.notifyMatchFailure(
+          op, "subview rank does not match its source buffer");
+
     // 2. Map dynamic offsets directly to OpFoldResult
     SmallVector<OpFoldResult> mixedOffsets = llvm::to_vector<4>(llvm::map_range(
         op.getOffsets(), [](Value v) { return OpFoldResult(v); }));
@@ -323,30 +353,28 @@ struct TileToTensorEliminate : OpRewritePattern<tile::ToTensorOp> {
 
   LogicalResult matchAndRewrite(tile::ToTensorOp op,
                                 PatternRewriter &rewriter) const final {
-    // The src is now memref (from Step 1).  The result type is tensor<>.
-    // Bridge the gap with UnrealizedConversionCast: memref → tensor.
     Value src = op.getOperand();
-    auto resultTy = op.getResult().getType();
-    if (op->getAttr("writable")) {
-      // The caller (tle.dsa.to_tensor defaults to writable=True) expects an
-      // in-place view: custom ops use such a tensor as a DPS out and write
-      // the results back into the source buffer. Lower it to a writable
-      // bufferization.to_tensor; a plain cast would make One-Shot
-      // Bufferization copy the out into a fresh UB allocation that
-      // hivm-plan-memory cannot plan, which ends up as a `call @malloc` in
-      // the device code (AICore link failure) and a broken dataflow.
-      rewriter.replaceOpWithNewOp<bufferization::ToTensorOp>(
-          op, cast<RankedTensorType>(resultTy), src,
-          /*restrict=*/true, /*writable=*/true);
+    auto resultTy = dyn_cast<RankedTensorType>(op.getResult().getType());
+    auto srcTy = dyn_cast<MemRefType>(src.getType());
+    if (!resultTy || !srcTy)
+      return failure();
+    bool writable = op->getAttr("writable") != nullptr;
+    auto flatTy = RankedTensorType::get({srcTy.getNumElements()},
+                                        srcTy.getElementType());
+    Value flat = rewriter.create<bufferization::ToTensorOp>(
+        op.getLoc(), flatTy, src, /*restrict=*/true, writable);
+    if (resultTy.getRank() <= 1) {
+      rewriter.replaceOp(op, flat);
       return success();
     }
-    if (src.getType() != resultTy) {
-      auto cast = rewriter.create<UnrealizedConversionCastOp>(op.getLoc(),
-                                                              resultTy, src);
-      rewriter.replaceOp(op, cast->getResult(0));
-    } else {
-      rewriter.replaceOp(op, src);
-    }
+    if (resultTy.getNumElements() != flatTy.getNumElements())
+      return failure();
+    ReassociationIndices group;
+    for (int64_t i = 0; i < resultTy.getRank(); ++i)
+      group.push_back(i);
+    auto expand = rewriter.create<tensor::ExpandShapeOp>(
+        op.getLoc(), resultTy, flat, ArrayRef<ReassociationIndices>{group});
+    rewriter.replaceOp(op, expand.getResult());
     return success();
   }
 };
@@ -356,6 +384,33 @@ struct TileToTensorEliminate : OpRewritePattern<tile::ToTensorOp> {
 //   - tile.* source  → hivm.copy (on-chip buffer DMA)
 //   - !tt.ptr source → memref.copy (GM→local DMA; later passes lower it)
 // =============================================================================
+static Value flattenTileCopyOperand(Value mem, PatternRewriter &rewriter) {
+  if (auto cast = mem.getDefiningOp<UnrealizedConversionCastOp>()) {
+    if (cast->getNumOperands() == 1) {
+      Value inner = cast.getOperand(0);
+      if (auto srcTy = dyn_cast<MemRefType>(inner.getType())) {
+        if (srcTy.getRank() == 1)
+          return inner;
+      } else {
+        Value converted = getAsMemRef(inner, rewriter);
+        if (auto srcTy = dyn_cast<MemRefType>(converted.getType()))
+          if (srcTy.getRank() == 1)
+            return converted;
+      }
+    }
+  }
+  auto ty = dyn_cast<MemRefType>(mem.getType());
+  if (!ty || ty.getRank() <= 1 || !ty.hasStaticShape())
+    return mem;
+  ReassociationIndices group;
+  for (int64_t i = 0; i < ty.getRank(); ++i)
+    group.push_back(i);
+  SmallVector<ReassociationIndices> reassoc{group};
+  auto flatTy = memref::CollapseShapeOp::computeCollapsedType(ty, reassoc);
+  return rewriter.create<memref::CollapseShapeOp>(mem.getLoc(), flatTy, mem,
+                                                  reassoc);
+}
+
 struct TileCopyToHIVM : OpRewritePattern<tile::CopyOp> {
   using OpRewritePattern<tile::CopyOp>::OpRewritePattern;
 
@@ -379,6 +434,8 @@ struct TileCopyToHIVM : OpRewritePattern<tile::CopyOp> {
       rewriter.replaceOpWithNewOp<memref::CopyOp>(op, srcMem, dstMem);
       return success();
     }
+    srcMem = flattenTileCopyOperand(srcMem, rewriter);
+    dstMem = flattenTileCopyOperand(dstMem, rewriter);
     rewriter.create<hivm::CopyOp>(op.getLoc(), TypeRange{}, srcMem, dstMem);
     rewriter.eraseOp(op);
     return success();
@@ -595,6 +652,46 @@ struct LowerMemrefCastToTensor
 };
 
 //===----------------------------------------------------------------------===//
+// Pattern: realize rank-changing memref casts as real strided views.
+//
+// tile buffers are flattened to 1-D memrefs.  A TLE tile.cube_launch that
+// views such a buffer as a 2-D L1/L0C operand materializes the view as an
+// unrealized_conversion_cast before the flattening runs; after flattening the
+// cast connects a 1-D memref to a 2-D identity memref.  Device codegen cannot
+// translate unrealized casts, so rebuild them as memref.reinterpret_cast.
+//===----------------------------------------------------------------------===//
+struct RealizeRankChangingMemRefCast
+    : public OpRewritePattern<UnrealizedConversionCastOp> {
+  using OpRewritePattern::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(UnrealizedConversionCastOp op,
+                                PatternRewriter &rewriter) const override {
+    if (!isOneToOne(op))
+      return failure();
+    Value in = op.getInputs().front();
+    auto srcTy = dyn_cast<MemRefType>(in.getType());
+    auto dstTy = dyn_cast<MemRefType>(op->getResult(0).getType());
+    if (!srcTy || !dstTy)
+      return failure();
+    if (srcTy.getElementType() != dstTy.getElementType() ||
+        srcTy.getMemorySpace() != dstTy.getMemorySpace())
+      return failure();
+    if (srcTy.getNumElements() != dstTy.getNumElements())
+      return failure();
+    if (!srcTy.getLayout().isIdentity() || !dstTy.getLayout().isIdentity())
+      return failure();
+    if (srcTy.getRank() == dstTy.getRank())
+      return failure();
+    SmallVector<int64_t> strides(dstTy.getRank(), 1);
+    for (int i = dstTy.getRank() - 2; i >= 0; --i)
+      strides[i] = strides[i + 1] * dstTy.getShape()[i + 1];
+    rewriter.replaceOpWithNewOp<memref::ReinterpretCastOp>(
+        op, dstTy, in, 0, dstTy.getShape(), strides);
+    return success();
+  }
+};
+
+//===----------------------------------------------------------------------===//
 // Pattern C (utility): simplify chains of one-to-one unrealized casts whose
 // outer source type equals the outer result type.  This catches cases like
 //   %a = unrealized_conversion_cast %x : memref -> tensor
@@ -792,8 +889,12 @@ void CommonIRToHIVMPass::runOnOperation() {
     }                                                                          \
   }
 
-  APPLY_REWRITE_PATTERN(TileAllocToMemRef);
+  // Lower tile.subview before tile.alloc is flattened to a 1-D memref: the
+  // subview pattern needs the 2-D buffer shape to build memref.subview, and
+  // the rank-changing cast it creates is realized afterwards.
   APPLY_REWRITE_PATTERN(TileSubviewToMemrefSubview);
+  APPLY_REWRITE_PATTERN(TileAllocToMemRef);
+  APPLY_REWRITE_PATTERN(RealizeRankChangingMemRefCast);
   APPLY_REWRITE_PATTERN(TileToTensorEliminate);
   APPLY_REWRITE_PATTERN(TileCopyToHIVM);
   APPLY_REWRITE_PATTERN(TileStoreTensorToHIVM);

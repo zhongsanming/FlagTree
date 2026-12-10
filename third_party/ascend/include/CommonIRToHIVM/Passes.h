@@ -37,6 +37,9 @@ namespace triton {
 /// Creates a pass to convert CommonIR dialect to HIVM dialect.
 std::unique_ptr<OperationPass<ModuleOp>> createCommonIRToHIVMPass();
 
+/// Creates a pass to lower TensorView tile.load/store and tv.ptr arguments.
+std::unique_ptr<OperationPass<ModuleOp>> createCommonIRTensorViewToHIVMPass();
+
 /// Creates a pass to reduce sum strength for profitable add reductions.
 std::unique_ptr<OperationPass<ModuleOp>> createReduceSumStrengthPass();
 

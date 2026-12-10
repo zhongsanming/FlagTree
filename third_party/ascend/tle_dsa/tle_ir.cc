@@ -9,6 +9,7 @@
 
 #ifdef __TLE_DSA__
 #include "mlir-ext/Dialect/CommonIR/IR/CommonIRDialect.h"
+#include "triton-shared/Dialect/TensorView/IR/TensorViewDialect.h"
 
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
 #endif
@@ -443,6 +444,7 @@ void init_tle_dsa_ir(py::module &&m) {
   m.def("load_tile_dialects", [](MLIRContext &context) {
     DialectRegistry registry;
     registry.insert<mlir::triton::tile::CommonIRDialect>();
+    registry.insert<mlir::triton::tv::TensorViewDialect>();
     context.appendDialectRegistry(registry);
     context.loadAllAvailableDialects();
   });
@@ -550,25 +552,35 @@ void init_tle_dsa_ir(py::module &&m) {
       .def("create_tile_set_flag",
            [](TritonOpBuilder &self, int64_t producer, int64_t consumer,
               int64_t event) -> void {
+             auto *ctx = self.getBuilder().getContext();
              self.create<mlir::triton::tile::SetFlagOp>(
-                 static_cast<mlir::triton::tile::Pipe>(producer),
-                 static_cast<mlir::triton::tile::Pipe>(consumer),
-                 static_cast<mlir::triton::tile::EventID>(event));
+                 mlir::triton::tile::PipeAttr::get(
+                     ctx, static_cast<mlir::triton::tile::Pipe>(producer)),
+                 mlir::triton::tile::PipeAttr::get(
+                     ctx, static_cast<mlir::triton::tile::Pipe>(consumer)),
+                 mlir::triton::tile::EventIDAttr::get(
+                     ctx, static_cast<mlir::triton::tile::EventID>(event)));
            })
       // tile.wait_flag
       .def("create_tile_wait_flag",
            [](TritonOpBuilder &self, int64_t producer, int64_t consumer,
               int64_t event) -> void {
+             auto *ctx = self.getBuilder().getContext();
              self.create<mlir::triton::tile::WaitFlagOp>(
-                 static_cast<mlir::triton::tile::Pipe>(producer),
-                 static_cast<mlir::triton::tile::Pipe>(consumer),
-                 static_cast<mlir::triton::tile::EventID>(event));
+                 mlir::triton::tile::PipeAttr::get(
+                     ctx, static_cast<mlir::triton::tile::Pipe>(producer)),
+                 mlir::triton::tile::PipeAttr::get(
+                     ctx, static_cast<mlir::triton::tile::Pipe>(consumer)),
+                 mlir::triton::tile::EventIDAttr::get(
+                     ctx, static_cast<mlir::triton::tile::EventID>(event)));
            })
       // tile.pipe_barrier
       .def("create_tile_pipe_barrier",
            [](TritonOpBuilder &self, int64_t pipe) -> void {
+             auto *ctx = self.getBuilder().getContext();
              self.create<mlir::triton::tile::PipeBarrierOp>(
-                 static_cast<mlir::triton::tile::Pipe>(pipe));
+                 mlir::triton::tile::PipeAttr::get(
+                     ctx, static_cast<mlir::triton::tile::Pipe>(pipe)));
            })
       // tile.gm_offset — result pointer type matches the base
       .def("create_tile_gm_offset",
@@ -598,17 +610,111 @@ void init_tle_dsa_ir(py::module &&m) {
       // no token result, so the matching wait is emitted as a standalone op.
       .def("create_tile_cube_launch",
            [](TritonOpBuilder &self, Value &a, Value &b, Value &acc,
-              Value &stageA, Value &stageB, Value &dst, bool transposeA,
-              bool transposeB, bool init, std::string mma) -> void {
+              Value &stageA, Value &stageB, Value &dst, Value &aOffset,
+              Value &bOffset, Value &cOffset, Value &lda, Value &ldb,
+              Value &ldc, Value &mSize, Value &nSize, Value &kSize,
+              Value &init, bool transposeA, bool transposeB,
+              bool skipFixpipe, std::string mma) -> void {
              auto &builder = self.getBuilder();
              auto unitAttr = builder.getUnitAttr();
+             auto indexType = builder.getIndexType();
+             auto toIndex = [&](Value v) -> Value {
+               if (v.getType() == indexType)
+                 return v;
+               return builder.create<arith::IndexCastOp>(
+                   builder.getUnknownLoc(), indexType, v);
+             };
+             auto toI1 = [&](Value v) -> Value {
+               if (v.getType().isInteger(1))
+                 return v;
+               return builder.create<arith::TruncIOp>(
+                   builder.getUnknownLoc(), builder.getI1Type(), v);
+             };
              self.create<mlir::triton::tile::CubeLaunchOp>(
-                 a, b, acc, stageA, stageB, dst,
+                 a, b, acc, stageA, stageB, dst, toIndex(aOffset),
+                 toIndex(bOffset), toIndex(cOffset), toIndex(lda), toIndex(ldb),
+                 toIndex(ldc), toIndex(mSize), toIndex(nSize), toIndex(kSize),
+                 toI1(init),
                  transposeA ? unitAttr : mlir::UnitAttr(),
                  transposeB ? unitAttr : mlir::UnitAttr(),
-                 init ? unitAttr : mlir::UnitAttr(),
+                 skipFixpipe ? unitAttr : mlir::UnitAttr(),
                  mma.empty() ? mlir::StringAttr() : builder.getStringAttr(mma),
                  /*comment=*/mlir::StringAttr());
+           })
+      // tile.load_l1 — GM TensorView tile -> L1 staging buffer
+      .def("create_tile_load_l1",
+           [](TritonOpBuilder &self, Value &src, std::vector<Value> &indices,
+              Value &dst) -> void {
+             auto &builder = self.getBuilder();
+             auto indexType = builder.getIndexType();
+             SmallVector<Value> indexValues;
+             for (Value index : indices) {
+               if (index.getType() != indexType)
+                 index = self.create<arith::IndexCastOp>(indexType, index);
+               indexValues.push_back(index);
+             }
+             self.create<mlir::triton::tile::LoadL1Op>(src, indexValues, dst);
+           })
+      // tile.mmad — one L1 x L1 product accumulated into L0C
+      .def("create_tile_mmad",
+           [](TritonOpBuilder &self, Value &stageA, Value &stageB, Value &acc,
+              Value &init, Value &realM, Value &realK, Value &realN,
+              bool transposeA, bool transposeB) -> Value {
+             auto &builder = self.getBuilder();
+             auto unitAttr = builder.getUnitAttr();
+             auto indexType = builder.getIndexType();
+             auto toIndex = [&](Value v) -> Value {
+               if (v.getType() == indexType)
+                 return v;
+               return builder.create<arith::IndexCastOp>(
+                   builder.getUnknownLoc(), indexType, v);
+             };
+             auto toI1 = [&](Value v) -> Value {
+               if (v.getType().isInteger(1))
+                 return v;
+               return builder.create<arith::TruncIOp>(
+                   builder.getUnknownLoc(), builder.getI1Type(), v);
+             };
+             mlir::RankedTensorType resTy;
+             if (auto bufTy =
+                     mlir::dyn_cast<mlir::triton::tile::BufType>(
+                         acc.getType())) {
+               // The Cube result is the fractal (NZ) L0C tile, which is what
+               // the accumulator carries through a K loop.
+               auto shape = bufTy.getShape();
+               llvm::SmallVector<int64_t> frac;
+               if (shape.size() == 2) {
+                 frac = {shape[0] / 16, shape[1] / 16, 16, 16};
+               } else {
+                 frac.assign(shape.begin(), shape.end());
+               }
+               resTy = mlir::RankedTensorType::get(frac,
+                                                   bufTy.getElementType());
+             } else
+               resTy = mlir::cast<mlir::RankedTensorType>(acc.getType());
+             auto op = self.create<mlir::triton::tile::MmadOp>(
+                 resTy, stageA, stageB, acc, toI1(init), toIndex(realM),
+                 toIndex(realK), toIndex(realN),
+                 transposeA ? unitAttr : mlir::UnitAttr(),
+                 transposeB ? unitAttr : mlir::UnitAttr());
+             return op.getResult();
+           })
+      // tile.fixpipe — drain L0C to GM/UB
+      .def("create_tile_fixpipe",
+           [](TritonOpBuilder &self, Value &src, Value &dst, Value &cOffset,
+              Value &ldc, std::string dmaMode) -> void {
+             auto &builder = self.getBuilder();
+             auto indexType = builder.getIndexType();
+             auto toIndex = [&](Value v) -> Value {
+               if (v.getType() == indexType)
+                 return v;
+               return builder.create<arith::IndexCastOp>(
+                   builder.getUnknownLoc(), indexType, v);
+             };
+             self.create<mlir::triton::tile::FixpipeOp>(
+                 src, dst, toIndex(cOffset), toIndex(ldc),
+                 dmaMode.empty() ? mlir::StringAttr()
+                                 : builder.getStringAttr(dmaMode));
            })
       // tile.cube_wait
       .def("create_tile_cube_wait",

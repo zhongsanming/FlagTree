@@ -437,16 +437,38 @@ def tile_gm_offset(base, indices, strides, _semantic=None, _generator=None) -> t
 
 
 @builtin
-def tile_cube_launch(a: buffer, b: buffer, acc: buffer, stage_a: buffer, stage_b: buffer, dst,
-                     transpose_a: bool = False, transpose_b: bool = False, init: bool = False, mma: str = "",
+def tile_cube_launch(a, b, acc, stage_a, stage_b, dst,
+                     transpose_a: bool = False, transpose_b: bool = False,
+                     init: bool = False, mma: str = "",
+                     a_offset=0, b_offset=0, c_offset=0,
+                     lda=None, ldb=None, ldc=None,
+                     m_size=0, n_size=0, k_size=0,
+                     skip_fixpipe: bool = False,
                      _semantic=None, _generator=None):
-    """Launch a Cube matmul using CommonIR tile.cube_launch."""
+    """Launch a fused Cube matmul using CommonIR tile.cube_launch.
+
+    a/b are GM inputs, stage_a/stage_b are L1 buffers, acc is L0C and dst is
+    the GM output.  offsets/lds address an arbitrary tile; skip_fixpipe leaves
+    the result in L0C (for K-loop accumulation).
+    """
     transpose_a = _unwrap_if_constexpr(transpose_a)
     transpose_b = _unwrap_if_constexpr(transpose_b)
     init = _unwrap_if_constexpr(init)
     mma = _unwrap_if_constexpr(mma)
-    tle_semantic.tile_cube_launch(a, b, acc, stage_a, stage_b, dst, transpose_a, transpose_b, init, mma,
-                                  _semantic.builder)
+    skip_fixpipe = _unwrap_if_constexpr(skip_fixpipe)
+    if lda is None:
+        lda = stage_a.shape[1]
+    if ldb is None:
+        ldb = stage_b.shape[1]
+    if ldc is None:
+        ldc = acc.shape[1]
+    tle_semantic.tile_cube_launch(a, b, acc, stage_a, stage_b, dst,
+                                  transpose_a, transpose_b, init, mma,
+                                  a_offset, b_offset, c_offset, lda, ldb, ldc,
+                                  _unwrap_if_constexpr(m_size),
+                                  _unwrap_if_constexpr(n_size),
+                                  _unwrap_if_constexpr(k_size),
+                                  skip_fixpipe, _semantic.builder)
 
 
 @builtin
@@ -582,3 +604,274 @@ __all__ = [
     "from_buffer_to_tensor_pointer",
     "workspace",
 ]
+
+
+# ---------------------------------------------------------------------------
+# TLE-owned TensorView frontend
+# ---------------------------------------------------------------------------
+
+
+class tensor_view_type(tl.base_type):
+    """Triton type for a TensorView handle."""
+
+    def __init__(self, element_ty, rank, view_kind=None, tile=()):
+        self.element_ty = element_ty
+        self.rank = rank
+        self.view_kind = view_kind
+        self.tile = tuple(tile)
+
+    def _flatten_ir_types(self, builder, out):
+        out.append(
+            builder.get_tensor_view_ty(
+                self.element_ty.to_ir(builder),
+                self.rank,
+                self.view_kind or "",
+                list(self.tile),
+            )
+        )
+
+    def _unflatten_ir(self, handles, cursor):
+        return tensor_view(handles[cursor], self.element_ty, self.rank,
+                           self.view_kind, self.tile), cursor + 1
+
+    def mangle(self):
+        tile = "x".join(str(v) for v in self.tile)
+        return f"tv_{self.element_ty.mangle()}_{self.rank}_{self.view_kind}_{tile}"
+
+    def __str__(self):
+        return f"tensor_view<{self.element_ty}>[{self.rank}]"
+
+
+class tensor_view(tl.base_value):
+    """A TLE TensorView handle with an optional partition tile."""
+
+    def __init__(self, handle, element_ty, rank, view_kind=None, tile=(), base_handle=None):
+        self.handle = handle
+        self.type = tensor_view_type(element_ty, rank, view_kind, tile)
+        self.dtype = element_ty
+        self.rank = rank
+        self.tile = tuple(tile)
+        self.base_handle = handle if base_handle is None else base_handle
+
+    def _flatten_ir(self, handles):
+        handles.append(self.handle)
+
+
+def _row_major_strides(shape, _semantic):
+    strides = [1] * len(shape)
+    acc = 1
+    for i in range(len(shape) - 1, -1, -1):
+        strides[i] = acc
+        acc = acc * shape[i] if isinstance(shape[i], int) else 1
+    return strides
+
+
+@builtin
+def make_tensor_view(ptr, shape, strides=None, tile=None, padding_value="zero",
+                     _semantic=None):
+    """Create a TensorView over a GM pointer.
+
+    The view is a base view until a tile is supplied.  ``tile_load`` and
+    ``tile_store`` attach a partition encoding for the requested tile.
+    """
+    shape = [_unwrap_if_constexpr(s) for s in shape]
+    if strides is None:
+        strides = _row_major_strides(shape, _semantic)
+    strides = [_unwrap_if_constexpr(s) for s in strides]
+    shape_handles = [_semantic.to_tensor(s).handle for s in shape]
+    stride_handles = [_semantic.to_tensor(s).handle for s in strides]
+    base = _semantic.builder.create_tensor_view(ptr.handle, shape_handles,
+                                                stride_handles)
+    tile = tuple(_unwrap_if_constexpr(t) for t in tile) if tile is not None else ()
+    handle = base
+    if tile:
+        handle = _semantic.builder.create_partition_view(base, list(tile),
+                                                         padding_value)
+    return tensor_view(handle, ptr.dtype.element_ty, len(shape),
+                       "partition" if tile else None, tile, base_handle=base)
+
+
+@builtin
+def make_strided_view(ptr, shape, strides=None, tile=None, traversal=None,
+                      padding_value="zero", _semantic=None):
+    """Create a TensorView with an explicit traversal stride.
+
+    ``traversal`` is the element step taken per index entry.  Use
+    ``[1] * rank`` to index tiles by element coordinates, e.g. the document's
+    ``tile_load_l1(a_view, [pid_m * BM, k], out=sa)`` form.
+    """
+    if not tile:
+        raise ValueError("make_strided_view requires `tile`")
+    shape = [_unwrap_if_constexpr(s) for s in shape]
+    if strides is None:
+        strides = _row_major_strides(shape, _semantic)
+    strides = [_unwrap_if_constexpr(s) for s in strides]
+    base = _semantic.builder.create_tensor_view(
+        ptr.handle, [_semantic.to_tensor(s).handle for s in shape],
+        [_semantic.to_tensor(s).handle for s in strides])
+    tile = [_unwrap_if_constexpr(t) for t in tile]
+    traversal = ([_unwrap_if_constexpr(t) for t in traversal]
+                 if traversal is not None else [1] * len(tile))
+    handle = _semantic.builder.create_strided_view(base, tile, traversal,
+                                                   padding_value)
+    return tensor_view(handle, ptr.dtype.element_ty, len(shape), "strided",
+                       tile, base_handle=base)
+
+
+def _ensure_partition(view, shape, _semantic):
+    if shape is None:
+        if not view.tile:
+            raise ValueError("tile_load/tile_store on a base TensorView needs `shape`")
+        return view
+    shape = [_unwrap_if_constexpr(s) for s in shape]
+    handle = _semantic.builder.create_partition_view(view.base_handle,
+                                                     list(shape), "zero")
+    return tensor_view(handle, view.dtype, view.rank, "partition", shape,
+                       base_handle=view.base_handle)
+
+
+@builtin
+def tile_load(src, index=None, shape=None, dst_space=None, _semantic=None,
+              _generator=None) -> tensor:
+    """Load a tile from a TensorView through tile.load."""
+    view = _ensure_partition(src, shape, _semantic)
+    return tle_semantic.tile_load(view, index, dst_space, _semantic.builder)
+
+
+@builtin
+def tile_store(src, value=None, index=None, dst=None, shape=None,
+               src_space=None, _semantic=None, _generator=None):
+    """Store a tile into a TensorView through tile.store."""
+    view = _ensure_partition(src, shape, _semantic)
+    tle_semantic.tile_store(view, dst, value, index, _semantic.builder,
+                            src_space)
+
+
+__all__.extend([
+    "tensor_view",
+    "tensor_view_type",
+    "make_tensor_view",
+    "make_strided_view",
+    "tile_load",
+    "tile_store",
+])
+
+@builtin
+def tile_fixpipe(src, dst, dma_mode="nz2nd", c_offset=0, ldc=None,
+                 _semantic=None):
+    """Drain an L0C accumulator into a UB tile or a GM output.
+
+    ``src`` is the L0C buffer or a tile_mmad result; ``dst`` is a UB tile (the
+    vector-epilogue route) or a GM buffer addressed by ``c_offset``/``ldc``.
+    """
+    dma_mode = _unwrap_if_constexpr(dma_mode)
+    c_offset = _unwrap_if_constexpr(c_offset)
+    if ldc is None:
+        if isinstance(dst, buffer):
+            ldc = dst.shape[1]
+        elif hasattr(src, "shape") and len(src.shape) == 4:
+            # Fractal accumulator: recover the logical N.
+            ldc = src.shape[1] * 16
+        else:
+            ldc = 0
+    ldc = _unwrap_if_constexpr(ldc)
+    tle_semantic.tile_fixpipe(src, dst, dma_mode, c_offset, ldc,
+                              _semantic.builder)
+
+
+class _TilePoolStage:
+    __triton_compile_time_value__ = True
+
+    def __init__(self, pool, index):
+        self.pool = pool
+        self.index = index
+
+    def get(self, i=0):
+        return self.pool._slot(self.index, i)
+
+
+class _TilePool:
+    """Multi-buffered on-chip pool backing the doc-style ``tile_pool`` API."""
+
+    __triton_compile_time_value__ = True
+
+    def __init__(self, semantic, buffers, specs):
+        self.semantic = semantic
+        self.buffers = buffers
+        self.specs = specs
+
+    def stage(self, index):
+        return _TilePoolStage(self, index)
+
+    def _slot(self, index, i):
+        sem = self.semantic
+        shape = self.specs[i]
+        if isinstance(index, constexpr):
+            index = index.value
+        if isinstance(index, int):
+            offset = sem.to_tensor(index * shape[0])
+        else:
+            offset = sem.mul(index, sem.to_tensor(shape[0]), False)
+        offsets = [offset]
+        for _ in shape[1:]:
+            offsets.append(sem.to_tensor(0))
+        return tle_semantic.tile_subview(self.buffers[i], offsets, shape,
+                                         [1] * len(shape), sem.builder)
+
+
+@builtin
+def tile_pool(buffers, stages=2, _semantic=None, _generator=None):
+    """Allocate a multi-buffered pool.
+
+    ``buffers`` is ``[(shape, dtype, mem_space), ...]``; each entry gets
+    ``stages`` slots along its first dimension.  ``pool.stage(k).get(i)``
+    returns the k-th slot of buffer ``i``.
+    """
+    stages = _unwrap_if_constexpr(stages)
+    specs = []
+    bufs = []
+    for spec in buffers:
+        shape, dtype, space = spec
+        shape = [int(_unwrap_if_constexpr(s)) for s in shape]
+        specs.append(shape)
+        pool_shape = [stages * shape[0]] + shape[1:]
+        bufs.append(tile_alloc(pool_shape, dtype, space, _semantic=_semantic))
+    return _TilePool(_semantic, bufs, specs)
+
+
+@builtin
+def tile_load_l1(view, index, out, _semantic=None, _generator=None):
+    """Stage a TensorView tile from GM into an L1 buffer."""
+    tle_semantic.tile_load_l1(view, index, out, _semantic.builder)
+
+
+@builtin
+def tile_mmad(stage_a, stage_b, acc, clear_accum=True, real_m=None,
+              real_k=None, real_n=None, transpose_a=False, transpose_b=False,
+              _semantic=None, _generator=None):
+    """Accumulate one L1 x L1 product into the L0C accumulator.
+
+    ``clear_accum`` is a runtime i1: pass ``clear_accum=(k == 0)`` in a K loop.
+    """
+    clear_accum = _unwrap_if_constexpr(clear_accum)
+    transpose_a = _unwrap_if_constexpr(transpose_a)
+    transpose_b = _unwrap_if_constexpr(transpose_b)
+    if real_m is None:
+        real_m = stage_a.shape[0]
+    if real_k is None:
+        real_k = stage_a.shape[1]
+    if real_n is None:
+        real_n = stage_b.shape[1]
+    return tle_semantic.tile_mmad(stage_a, stage_b, acc, clear_accum,
+                                  _unwrap_if_constexpr(real_m),
+                                  _unwrap_if_constexpr(real_k),
+                                  _unwrap_if_constexpr(real_n),
+                                  transpose_a, transpose_b, _semantic.builder)
+
+
+__all__.extend([
+    "tile_fixpipe",
+    "tile_pool",
+    "tile_load_l1",
+    "tile_mmad",
+])

@@ -494,6 +494,7 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
         # commonir: fold tile.* ops away before the linalg lowering, which does
         # not know the CommonIR dialect. Followed by the inliner because the
         # lowering can leave unresolved !tile.buf function signatures.
+        ascend.passes.ttir.add_commonir_tensorview_to_hivm(pm)
         ascend.passes.ttir.add_commonir_to_hivm(pm)
         passes.common.add_inliner(pm)
         passes.common.add_canonicalizer(pm)
@@ -505,6 +506,7 @@ def ttir_to_linalg(mod, metadata, opt, *, named_ops=True):
 
         # commonir: a second run, since the linalg lowering can reintroduce
         # tile.* ops from buffer-typed values.
+        ascend.passes.ttir.add_commonir_tensorview_to_hivm(pm)
         ascend.passes.ttir.add_commonir_to_hivm(pm)
         passes.common.add_canonicalizer(pm)
         passes.common.add_cse(pm)

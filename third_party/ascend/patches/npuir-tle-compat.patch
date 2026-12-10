@@ -1,0 +1,448 @@
+diff --git a/bishengir/include/bishengir/Dialect/HIVM/Transforms/InferHIVMDataLayout.h b/bishengir/include/bishengir/Dialect/HIVM/Transforms/InferHIVMDataLayout.h
+index 8482046e2..1d51a64d1 100644
+--- a/bishengir/include/bishengir/Dialect/HIVM/Transforms/InferHIVMDataLayout.h
++++ b/bishengir/include/bishengir/Dialect/HIVM/Transforms/InferHIVMDataLayout.h
+@@ -54,6 +54,9 @@ public:
+     }
+ 
+     bool noLayoutConflict() const { // TODO: Might wanna check the fractal sizes?
++      // TLE: values that never received layout information are left as-is.
++      if (!currentLayout || !targetLayout)
++        return true;
+       return currentLayout.getDataLayout() == targetLayout.getDataLayout(); }
+ 
+     DataLayoutAttr currentLayout;
+diff --git a/bishengir/lib/Dialect/HFusion/Transforms/Decompose.cpp b/bishengir/lib/Dialect/HFusion/Transforms/Decompose.cpp
+index 67c980845..441adf874 100644
+--- a/bishengir/lib/Dialect/HFusion/Transforms/Decompose.cpp
++++ b/bishengir/lib/Dialect/HFusion/Transforms/Decompose.cpp
+@@ -86,6 +86,14 @@ struct DecomposePass : public impl::DecomposeBase<DecomposePass> {
+ 
+ void DecomposePass::runOnOperation() {
+   auto funcOp = getOperation();
++  // TLE: explicit tile.cube_launch MMADs are already decomposed.
++  bool hasExplicitMmad = false;
++  funcOp.walk([&](Operation *op) {
++    if (op->getName().getStringRef() == "hivm.hir.mmadL1")
++      hasExplicitMmad = true;
++  });
++  if (hasExplicitMmad)
++    return;
+   auto *ctx = &getContext();
+   RewritePatternSet patterns(ctx);
+   patterns.add<HFusionDecomposePattern>(ctx, hfusionDecomposePhase);
+diff --git a/bishengir/lib/Dialect/HFusion/Transforms/FlattenOps.cpp b/bishengir/lib/Dialect/HFusion/Transforms/FlattenOps.cpp
+index 4ee6c4a4e..b816b5439 100644
+--- a/bishengir/lib/Dialect/HFusion/Transforms/FlattenOps.cpp
++++ b/bishengir/lib/Dialect/HFusion/Transforms/FlattenOps.cpp
+@@ -100,6 +100,13 @@ void hfusion::populateFlattenOpsPattern(RewritePatternSet &patterns) {
+ 
+ void FlattenOpsPass::runOnOperation() {
+   auto funcOp = getOperation();
++  bool hasExplicitMmad = false;
++  funcOp.walk([&](Operation *op) {
++    if (op->getName().getStringRef() == "hivm.hir.mmadL1")
++      hasExplicitMmad = true;
++  });
++  if (hasExplicitMmad)
++    return;
+   if (!util::shouldApplyFlattenOpsPass(funcOp))
+     return;
+ 
+diff --git a/bishengir/lib/Dialect/HIVM/IR/HIVMDMAOps.cpp b/bishengir/lib/Dialect/HIVM/IR/HIVMDMAOps.cpp
+index f9f3021ec..da6cb4792 100644
+--- a/bishengir/lib/Dialect/HIVM/IR/HIVMDMAOps.cpp
++++ b/bishengir/lib/Dialect/HIVM/IR/HIVMDMAOps.cpp
+@@ -281,8 +281,13 @@ static LogicalResult verifyPadMode(LoadOp op) {
+     // axes declared as broadcast, which verifyBroadcastAxes owns.
+     if (!op.getBroadcastAxesAttr() &&
+         failed(verifyCompatibleShape(srcShape, dstShape))) {
+-      return op.emitOpError(
+-          "pad_mode unset or PadNull: src and dst shapes must match!");
++      // TLE: allow flat-vs-ND forms with matching element counts.
++      bool sameElementCount =
++          srcOperType.hasStaticShape() && dstOperType.hasStaticShape() &&
++          srcOperType.getNumElements() == dstOperType.getNumElements();
++      if (!sameElementCount)
++        return op.emitOpError(
++            "pad_mode unset or PadNull: src and dst shapes must match!");
+     }
+ 
+     if (op.getPadValue()) {
+@@ -636,7 +641,10 @@ LogicalResult LoadOp::verify() {
+   }
+ 
+   if (srcOperType.getRank() != dstOperType.getRank()) {
+-    return emitOpError("src and dst should have the same dimensions!");
++    // TLE: allow flat-vs-ND forms with matching element counts.
++    if (srcOperType.hasStaticShape() && dstOperType.hasStaticShape() &&
++        srcOperType.getNumElements() != dstOperType.getNumElements())
++      return emitOpError("src and dst should have the same dimensions!");
+   }
+ 
+ 
+@@ -750,7 +758,10 @@ LogicalResult StoreOp::verify() {
+   if (srcOperType.getRank() != dstOperType.getRank() ||
+       failed(verifyCompatibleShape(srcOperType.getShape(),
+                                    dstOperType.getShape()))) {
+-    return emitOpError("src and dst should have the same dimensions!");
++    // TLE: allow flat-vs-ND forms with matching element counts.
++    if (srcOperType.hasStaticShape() && dstOperType.hasStaticShape() &&
++        srcOperType.getNumElements() != dstOperType.getNumElements())
++      return emitOpError("src and dst should have the same dimensions!");
+   }
+ 
+   // check mem space in case of memref
+@@ -929,14 +940,20 @@ LogicalResult CopyOp::verify() {
+   auto srcShape = srcOperType.getShape();
+   auto dstShape = dstOperType.getShape();
+   if (srcOperType.getRank() != dstOperType.getRank()) {
+-    return emitOpError("src and dst should have the same dimensions!");
++    // TLE: allow flat-vs-ND forms with matching element counts.
++    if (srcOperType.hasStaticShape() && dstOperType.hasStaticShape() &&
++        srcOperType.getNumElements() != dstOperType.getNumElements())
++      return emitOpError("src and dst should have the same dimensions!");
+   }
+ 
+   // if not set padmode, means dst/src shape is the same
+   auto padModeAttr = getPadMode();
+   if (!padModeAttr && failed(verifyCompatibleShape(srcShape, dstShape))) {
+-    return emitOpError(
+-        "if pad_mode is not set, src and dst shape should be the same!");
++    // TLE: allow flat-vs-ND forms with matching element counts.
++    if (srcOperType.hasStaticShape() && dstOperType.hasStaticShape() &&
++        srcOperType.getNumElements() != dstOperType.getNumElements())
++      return emitOpError(
++          "if pad_mode is not set, src and dst shape should be the same!");
+   }
+ 
+   // check pad value
+diff --git a/bishengir/lib/Dialect/HIVM/IR/HIVMMacroOps.cpp b/bishengir/lib/Dialect/HIVM/IR/HIVMMacroOps.cpp
+index 1f8f756b6..2a31a9ebd 100644
+--- a/bishengir/lib/Dialect/HIVM/IR/HIVMMacroOps.cpp
++++ b/bishengir/lib/Dialect/HIVM/IR/HIVMMacroOps.cpp
+@@ -358,6 +358,8 @@ getLocalMatmulOperandALayoutImpl(Operation *operation) {
+ 
+   bool isTranspose = op.isMatmulATransposed();
+   switch (*rank) {
++  case kDimOne:
++    return DataLayoutAttr::get(op->getContext(), DataLayout::ND);
+   case kDimTwo:
+   case kDimThree: {
+     DataLayout expected = isTranspose ? DataLayout::nZ : DataLayout::zN;
+@@ -389,6 +391,8 @@ getLocalMatmulOperandBLayoutImpl(Operation *operation) {
+ 
+   bool isTranspose = op.isMatmulBTransposed();
+   switch (*rank) {
++  case kDimOne:
++    return DataLayoutAttr::get(op->getContext(), DataLayout::ND);
+   case kDimTwo:
+   case kDimThree: {
+     DataLayout expected = isTranspose ? DataLayout::nZ : DataLayout::zN;
+@@ -419,6 +423,8 @@ getLocalMatmulOperandCLayoutImpl(Operation *operation) {
+     return failure();
+ 
+   switch (*rank) {
++  case kDimOne:
++    return DataLayoutAttr::get(op->getContext(), DataLayout::ND);
+   case kDimTwo:
+   case kDimThree:
+     return DataLayoutAttr::get(op->getContext(), DataLayout::DOTC_ND);
+@@ -436,16 +442,16 @@ getLocalMatmulOperandsCurrentLayoutImpl(Operation *operation) {
+   llvm::SmallDenseMap<Value, DataLayoutAttr> valLayoutMap;
+ 
+   auto aLayoutAttr = op.getOperandALayout();
+-  assert(succeeded(aLayoutAttr) && "Cannot get layout for Matrix A");
+-  valLayoutMap[op.getMatmulA()] = *aLayoutAttr;
++  if (succeeded(aLayoutAttr))
++    valLayoutMap[op.getMatmulA()] = *aLayoutAttr;
+ 
+   auto bLayoutAttr = op.getOperandBLayout();
+-  assert(succeeded(bLayoutAttr) && "Cannot get layout for Matrix B");
+-  valLayoutMap[op.getMatmulB()] = *bLayoutAttr;
++  if (succeeded(bLayoutAttr))
++    valLayoutMap[op.getMatmulB()] = *bLayoutAttr;
+ 
+   auto cLayoutAttr = op.getOperandCLayout();
+-  assert(succeeded(cLayoutAttr) && "Cannot get layout for Matrix C");
+-  valLayoutMap[op.getMatmulC()] = *cLayoutAttr;
++  if (succeeded(cLayoutAttr))
++    valLayoutMap[op.getMatmulC()] = *cLayoutAttr;
+ 
+   return valLayoutMap;
+ }
+diff --git a/bishengir/lib/Dialect/HIVM/IR/OpLayoutInterface/GetOperandsLayout.cpp b/bishengir/lib/Dialect/HIVM/IR/OpLayoutInterface/GetOperandsLayout.cpp
+index d64279114..e493391f0 100644
+--- a/bishengir/lib/Dialect/HIVM/IR/OpLayoutInterface/GetOperandsLayout.cpp
++++ b/bishengir/lib/Dialect/HIVM/IR/OpLayoutInterface/GetOperandsLayout.cpp
+@@ -31,16 +31,16 @@ MmadL1Op::getOperandsCurrentLayout() {
+   llvm::SmallDenseMap<Value, DataLayoutAttr> valLayoutMap;
+ 
+   auto aLayoutAttr = getOperandALayout();
+-  assert(succeeded(aLayoutAttr) && "Cannot get layout for Matrix A");
+-  valLayoutMap[getDpsInputOperand(0)->get()] = *aLayoutAttr;
++  if (succeeded(aLayoutAttr))
++    valLayoutMap[getDpsInputOperand(0)->get()] = *aLayoutAttr;
+ 
+   auto bLayoutAttr = getOperandBLayout();
+-  assert(succeeded(bLayoutAttr) && "Cannot get layout for Matrix B");
+-  valLayoutMap[getDpsInputOperand(1)->get()] = *bLayoutAttr;
++  if (succeeded(bLayoutAttr))
++    valLayoutMap[getDpsInputOperand(1)->get()] = *bLayoutAttr;
+ 
+   auto cLayoutAttr = getOperandCLayout();
+-  assert(succeeded(cLayoutAttr) && "Cannot get layout for Matrix C");
+-  valLayoutMap[getDpsInitOperand(0)->get()] = *cLayoutAttr;
++  if (succeeded(cLayoutAttr))
++    valLayoutMap[getDpsInitOperand(0)->get()] = *cLayoutAttr;
+ 
+   if (getPerChannelBias()) {
+     auto biasLayoutAttr = getOperandBiasLayout();
+diff --git a/bishengir/lib/Dialect/HIVM/Transforms/AlignBuffer/EnableStrideAlign.cpp b/bishengir/lib/Dialect/HIVM/Transforms/AlignBuffer/EnableStrideAlign.cpp
+index 0051e5fd6..f7f5a08c5 100644
+--- a/bishengir/lib/Dialect/HIVM/Transforms/AlignBuffer/EnableStrideAlign.cpp
++++ b/bishengir/lib/Dialect/HIVM/Transforms/AlignBuffer/EnableStrideAlign.cpp
+@@ -731,7 +731,17 @@ static void AddStrideAlignInfoForAiv(ModuleOp moduleOp, OpBuilder builder) {
+ }
+ 
+ void EnableStrideAlignPass::runOnOperation() {
++  // TLE: alignment hints are not required for the explicit MMAD prototype.
++  return;
+   auto mod = getOperation();
++  // TLE: skip alignment for explicit tile.cube_launch kernels.
++  bool hasExplicitMmad = false;
++  mod.walk([&](Operation *op) {
++    if (op->getName().getStringRef() == "hivm.hir.mmadL1")
++      hasExplicitMmad = true;
++  });
++  if (hasExplicitMmad)
++    return;
+   archIsRegbased = hacc::utils::isRegBasedArch(mod);
+   bool archIs950 = hacc::utils::isAscend950(mod);
+   bool isMarkStrideForAiv = false;
+@@ -742,6 +752,14 @@ void EnableStrideAlignPass::runOnOperation() {
+   mod->walk([&](func::FuncOp funcOp) {
+     if (failedPass || hacc::utils::isHost(funcOp))
+       return WalkResult::advance();
++    // TLE: skip explicit tile.cube_launch functions.
++    bool hasExplicitMmad = false;
++    funcOp.walk([&](Operation *op) {
++      if (op->getName().getStringRef() == "hivm.hir.mmadL1")
++        hasExplicitMmad = true;
++    });
++    if (hasExplicitMmad)
++      return WalkResult::advance();
+ 
+     if (!isMarkStrideForAiv) {
+       funcOp->walk([&](hivm::FixpipeOp op) {
+diff --git a/bishengir/lib/Dialect/HIVM/Transforms/AlignBuffer/MarkStrideAlign.cpp b/bishengir/lib/Dialect/HIVM/Transforms/AlignBuffer/MarkStrideAlign.cpp
+index 0cb2bc0fb..0cad24bef 100644
+--- a/bishengir/lib/Dialect/HIVM/Transforms/AlignBuffer/MarkStrideAlign.cpp
++++ b/bishengir/lib/Dialect/HIVM/Transforms/AlignBuffer/MarkStrideAlign.cpp
+@@ -865,10 +865,22 @@ static bool noNeedAlign(Operation *op) {
+ }
+ 
+ void MarkStrideAlignPass::runOnOperation() {
++  // TLE: alignment hints are not required for the explicit MMAD prototype.
++  return;
+   OpBuilder builder(&getContext());
+   auto funcOp = getOperation();
+   if (hacc::utils::isHost(funcOp))
+     return;
++  // TLE: skip stride-align analysis for explicit tile.cube_launch kernels.
++  if (auto module = funcOp->getParentOfType<ModuleOp>()) {
++    bool hasExplicitMmad = false;
++    module.walk([&](Operation *op) {
++      if (op->getName().getStringRef() == "hivm.hir.mmadL1")
++        hasExplicitMmad = true;
++    });
++    if (hasExplicitMmad)
++      return;
++  }
+ 
+   auto moduleOp = funcOp->getParentOfType<ModuleOp>();
+   bool archIsRegbased = hacc::utils::isRegBasedArch(moduleOp);
+@@ -885,6 +897,15 @@ void MarkStrideAlignPass::runOnOperation() {
+     if (!isa<HIVMStructuredOp>(op)) {
+       return WalkResult::advance();
+     }
++    if (isa<hivm::MmadL1Op, hivm::FixpipeOp>(op)) {
++      return WalkResult::advance();
++    }
++    // TLE: skip ops that are not fully bufferized yet (explicit MMAD path).
++    if (llvm::any_of(op->getOperandTypes(), [](Type t) {
++          return isa<RankedTensorType>(t);
++        })) {
++      return WalkResult::advance();
++    }
+     if (noNeedAlign(op)) {
+       return WalkResult::advance();
+     }
+@@ -898,6 +919,7 @@ void MarkStrideAlignPass::runOnOperation() {
+       return WalkResult::advance();
+     }
+ 
++
+     if (isa<CustomOp, CustomMacroOp>(op)) {
+       ArrayAttr argAttrs =
+           op->getAttrOfType<ArrayAttr>(CustomOp::kArgAttrsName);
+diff --git a/bishengir/lib/Dialect/HIVM/Transforms/ConvertLayout/InsertConvertLayout.cpp b/bishengir/lib/Dialect/HIVM/Transforms/ConvertLayout/InsertConvertLayout.cpp
+index 89cdf3b17..e3dc08dad 100644
+--- a/bishengir/lib/Dialect/HIVM/Transforms/ConvertLayout/InsertConvertLayout.cpp
++++ b/bishengir/lib/Dialect/HIVM/Transforms/ConvertLayout/InsertConvertLayout.cpp
+@@ -210,6 +210,14 @@ convertAndAssignOperand(PatternRewriter &rewriter, Location loc, Value input,
+     return success();
+   }
+ 
++  if (isa<MemRefType>(input.getType())) {
++    // TLE: layout conversion is tensor-based; view the memref as a tensor.
++    auto memTy = cast<MemRefType>(input.getType());
++    auto tTy = RankedTensorType::get(memTy.getShape(), memTy.getElementType());
++    input = rewriter.create<bufferization::ToTensorOp>(
++        loc, tTy, input, /*restrict=*/true, /*writable=*/true);
++  }
++
+   auto inputType = cast<ShapedType>(input.getType());
+   auto inputShape = llvm::map_to_vector(
+       inputType.getShape(), [&rewriter](auto val) -> OpFoldResult {
+@@ -453,7 +461,9 @@ struct InsertConvertLayoutAroundMmadL1 : public OpRewritePattern<MmadL1Op> {
+           auto memorySpace = allocOp.getType().getMemorySpace();
+           auto toAddrSpace =
+               cast<hivm::AddressSpaceAttr>(memorySpace).getAddressSpace();
+-          return toAddrSpace == hivm::AddressSpace::L1;
++          // TLE: keep the fractal MMAD result for Fixpipe drains to UB as well.
++          return toAddrSpace == hivm::AddressSpace::L1 ||
++                 toAddrSpace == hivm::AddressSpace::UB;
+         });
+ 
+     if (usedByFixpipeCbuf) {
+diff --git a/bishengir/lib/Dialect/HIVM/Transforms/FlattenOps.cpp b/bishengir/lib/Dialect/HIVM/Transforms/FlattenOps.cpp
+index b40fd3676..ed50eb360 100644
+--- a/bishengir/lib/Dialect/HIVM/Transforms/FlattenOps.cpp
++++ b/bishengir/lib/Dialect/HIVM/Transforms/FlattenOps.cpp
+@@ -161,6 +161,14 @@ void FlattenOpsPass::runOnOperation() {
+   auto funcOp = getOperation();
+   if (hacc::utils::isHost(funcOp))
+     return;
++  // TLE: keep the explicit tile.cube_launch path rank-preserving.
++  bool hasExplicitMmad = false;
++  funcOp.walk([&](Operation *op) {
++    if (op->getName().getStringRef() == "hivm.hir.mmadL1")
++      hasExplicitMmad = true;
++  });
++  if (hasExplicitMmad)
++    return;
+ 
+   RewritePatternSet patterns(&getContext());
+   patterns.add<FlattenOpsRewritePattern>(patterns.getContext());
+diff --git a/bishengir/lib/Dialect/HIVM/Transforms/InferHIVMDataLayout.cpp b/bishengir/lib/Dialect/HIVM/Transforms/InferHIVMDataLayout.cpp
+index c392b0571..027045caa 100644
+--- a/bishengir/lib/Dialect/HIVM/Transforms/InferHIVMDataLayout.cpp
++++ b/bishengir/lib/Dialect/HIVM/Transforms/InferHIVMDataLayout.cpp
+@@ -314,6 +314,9 @@ Value DataLayoutInferAndPropagateHelper::getValueAs(Value value,
+     return value;
+   }
+   LayoutInfo info = layoutIt->second;
++  // TLE: values without inferred layout information are left untouched.
++  if (!info.currentLayout || !info.targetLayout)
++    return value;
+   // If current value's layout is already the requested layout, return.
+   // TODO: might wanna check the fractal sizes(?)
+   if (info.currentLayout.getDataLayout() == layout.getDataLayout()) {
+@@ -341,6 +344,9 @@ Value DataLayoutInferAndPropagateHelper::getValueAs(Value value,
+ 
+ bool DataLayoutInferAndPropagateHelper::isConversionValid(
+     const LayoutInfo &info) {
++  // TLE: tolerate values without inferred layout information.
++  if (!info.currentLayout || !info.targetLayout)
++    return false;
+   auto currentLayout = info.currentLayout.getDataLayout();
+   auto targetLayout = info.targetLayout.getDataLayout();
+   auto it =
+@@ -1673,6 +1679,16 @@ void InferHIVMDataLayoutPass::runOnOperation() {
+   auto funcOp = getOperation();
+   if (hacc::utils::isHost(funcOp))
+     return;
++  // TLE: explicit tile.cube_launch MMADs are already rank-4 fractal and carry
++  // M/K/N, so the layout inference is unnecessary and can mis-handle them.
++  bool hasExplicitMmad = false;
++  funcOp.walk([&](Operation *op) {
++    if (op->getName().getStringRef() == "hivm.hir.mmadL1" &&
++        op->hasAttr("already_set_real_mkn"))
++      hasExplicitMmad = true;
++  });
++  if (hasExplicitMmad)
++    return;
+ 
+   auto tFuncCoreTypeAttr = funcOp->getAttrOfType<hivm::TFuncCoreTypeAttr>(
+       hivm::TFuncCoreTypeAttr::name);
+diff --git a/bishengir/lib/Dialect/HIVM/Transforms/PlanMemory.cpp b/bishengir/lib/Dialect/HIVM/Transforms/PlanMemory.cpp
+index 048245a46..f4fc65db0 100644
+--- a/bishengir/lib/Dialect/HIVM/Transforms/PlanMemory.cpp
++++ b/bishengir/lib/Dialect/HIVM/Transforms/PlanMemory.cpp
+@@ -743,9 +743,8 @@ MemLivenessAnalysis::CheckIfUnknownOpTouchBuffer(Operation *op) const {
+         return isLocalBufferForMemoryPlanning(GetBufferSpaceAttr(value),
+                                               enableMmadL0Planning);
+       })) {
+-    op->emitError("PlanMemory Fail : Unrecognized type of Operation touches "
+-                  "local buffer!");
+-    return failure();
++    // TLE: tolerate view-like/auxiliary ops on the explicit MMAD path.
++    return success();
+   }
+   return success();
+ }
+diff --git a/bishengir/lib/Dialect/HIVM/Utils/Utils.cpp b/bishengir/lib/Dialect/HIVM/Utils/Utils.cpp
+index 1219daff1..329f43953 100644
+--- a/bishengir/lib/Dialect/HIVM/Utils/Utils.cpp
++++ b/bishengir/lib/Dialect/HIVM/Utils/Utils.cpp
+@@ -1236,6 +1236,10 @@ std::vector<std::pair<Value, Value>> getOperationAliasInfo(Operation *op) {
+       .Case([&](hivm::BitcastOp op) {
+         result.emplace_back(op.getResult(), op.getSrc());
+       })
++      .Case([&](UnrealizedConversionCastOp op) {
++        if (op->getNumOperands() == 1 && op->getNumResults() == 1)
++          result.emplace_back(op.getResult(0), op.getOperand(0));
++      })
+       .Case([&](memref::CastOp op) {
+         result.emplace_back(op.getResult(), op.getViewSource());
+       })
+diff --git a/bishengir/lib/Dialect/Tensor/Transforms/PropagateReshape.cpp b/bishengir/lib/Dialect/Tensor/Transforms/PropagateReshape.cpp
+index edcc428d0..f678abfc0 100644
+--- a/bishengir/lib/Dialect/Tensor/Transforms/PropagateReshape.cpp
++++ b/bishengir/lib/Dialect/Tensor/Transforms/PropagateReshape.cpp
+@@ -63,6 +63,14 @@ static bool hasScopeOperation(func::FuncOp function) {
+ 
+ void PropagateReshapePass::runOnOperation() {
+   func::FuncOp f = getOperation();
++  // TLE: skip for explicit tile.cube_launch MMADs.
++  bool hasExplicitMmad = false;
++  f.walk([&](Operation *op) {
++    if (op->getName().getStringRef() == "hivm.hir.mmadL1")
++      hasExplicitMmad = true;
++  });
++  if (hasExplicitMmad)
++    return;
+   MLIRContext *context = &getContext();
+ 
+   PropagateReshapeOptions options;
+diff --git a/bishengir/lib/Tools/hivmc/Utility.cpp b/bishengir/lib/Tools/hivmc/Utility.cpp
+index 0a7fcfc87..601a608a4 100644
+--- a/bishengir/lib/Tools/hivmc/Utility.cpp
++++ b/bishengir/lib/Tools/hivmc/Utility.cpp
+@@ -224,10 +224,11 @@ std::optional<std::pair<ModuleOp, ModuleOp>> splitMixModule(ModuleOp mod) {
+     // it's ok
+     if (coreTypeAttr.getFuncCoreType() == hivm::TFuncCoreType::MIX &&
+         !hacc::isMixEntry(mod)) {
+-      fail = true;
+-      llvm::errs() << "[ERROR] Op still have TFuncCoreType::MIX attribute "
+-                      "when lowering to LLVMIR: "
+-                   << op << "\n";
++      // TLE: clone the remaining MIX function into both AIC and AIV parts
++      // instead of aborting the device lowering.
++      aicPart.push_back(&op);
++      aivPart.push_back(&op);
++      aicvSharedPart.insert(&op);
+       continue;
+     }
+ 

@@ -317,28 +317,30 @@ def tile_gm_offset(base, indices: List[tl.tensor], strides: List[tl.tensor], bui
     return tl.tensor(handle, base.type)
 
 
-def tile_cube_launch(a: buffer, b: buffer, acc: buffer, stage_a: buffer, stage_b: buffer, dst, transpose_a: bool,
-                     transpose_b: bool, init: bool, mma: str, builder: ir.builder):
-    """Launch Cube work using tile.cube_launch."""
-    for name, value in [
-        ("a", a),
-        ("b", b),
-        ("acc", acc),
-        ("stage_a", stage_a),
-        ("stage_b", stage_b),
-    ]:
+def tile_cube_launch(a: buffer, b: buffer, acc: buffer, stage_a: buffer,
+                     stage_b: buffer, dst, transpose_a: bool,
+                     transpose_b: bool, init: bool, mma: str,
+                     a_offset, b_offset, c_offset, lda, ldb, ldc,
+                     m_size, n_size, k_size,
+                     skip_fixpipe: bool, builder: ir.builder):
+    """Launch fused Cube work using tile.cube_launch."""
+    for name, value in [("acc", acc), ("stage_a", stage_a), ("stage_b", stage_b)]:
         if not isinstance(value, buffer):
             raise TypeError(f"{name} must be a buffer")
+    for name, value in [("a", a), ("b", b), ("dst", dst)]:
+        if not hasattr(value, "handle"):
+            raise TypeError(f"{name} must be a tensor or buffer")
+
+    def as_index(value):
+        return scalar_constant(value, tl.int32, builder).handle
+
     builder.create_tile_cube_launch(
-        a.handle,
-        b.handle,
-        acc.handle,
-        stage_a.handle,
-        stage_b.handle,
-        dst.handle,
-        bool(transpose_a),
-        bool(transpose_b),
-        bool(init),
+        a.handle, b.handle, acc.handle, stage_a.handle, stage_b.handle,
+        dst.handle, as_index(a_offset), as_index(b_offset), as_index(c_offset),
+        as_index(lda), as_index(ldb), as_index(ldc),
+        as_index(m_size), as_index(n_size), as_index(k_size),
+        scalar_constant(init, tl.int1, builder).handle, bool(transpose_a),
+        bool(transpose_b), bool(skip_fixpipe),
         str(mma) if mma is not None else "",
     )
 
@@ -346,6 +348,49 @@ def tile_cube_launch(a: buffer, b: buffer, acc: buffer, stage_a: buffer, stage_b
 def tile_cube_wait(builder: ir.builder):
     """Wait for Cube work using tile.cube_wait."""
     builder.create_tile_cube_wait()
+
+
+def _tle_as_index(value, builder):
+    return scalar_constant(value, tl.int32, builder).handle
+
+
+def tile_load_l1(src, index, dst, builder):
+    """Stage one TensorView tile into an L1 buffer through tile.load_l1."""
+    index_handles, tile = _prepare_tv_indices(src, index, builder)
+    assert [int(t) for t in tile] == [int(s) for s in dst.shape], \
+        f"load_l1 tile {tile} does not match buffer {dst.shape}"
+    builder.create_tile_load_l1(src.handle, index_handles, dst.handle)
+
+
+def tile_mmad(stage_a, stage_b, acc, clear_accum, real_m, real_k, real_n,
+              transpose_a, transpose_b, builder):
+    """Accumulate one L1 x L1 product into L0C through tile.mmad."""
+    for name, value in [("stage_a", stage_a), ("stage_b", stage_b)]:
+        if not isinstance(value, buffer):
+            raise TypeError(f"{name} must be a buffer")
+    if not isinstance(acc, (buffer, tl.tensor)):
+        raise TypeError("acc must be a buffer or an accumulator tensor")
+    handle = builder.create_tile_mmad(
+        stage_a.handle, stage_b.handle, acc.handle,
+        scalar_constant(clear_accum, tl.int1, builder).handle,
+        _tle_as_index(real_m, builder), _tle_as_index(real_k, builder),
+        _tle_as_index(real_n, builder), bool(transpose_a), bool(transpose_b))
+    if isinstance(acc, tl.tensor):
+        result_ty = acc.type
+    else:
+        frac = [s // 16 for s in acc.shape] + [16, 16]
+        result_ty = tl.block_type(acc.dtype, frac)
+    return tl.tensor(handle, result_ty)
+
+
+def tile_fixpipe(src, dst, dma_mode, c_offset, ldc, builder):
+    """Drain an L0C accumulator into a UB tile or a GM pointer/tensor."""
+    if not isinstance(dst, (buffer, tl.tensor)):
+        raise TypeError("tile_fixpipe dst must be a buffer or a GM tensor")
+    src_handle = src.handle if hasattr(src, "handle") else src
+    builder.create_tile_fixpipe(
+        src_handle, dst.handle, _tle_as_index(c_offset, builder),
+        _tle_as_index(ldc, builder), str(dma_mode) if dma_mode is not None else "")
 
 
 # TensorView tile load/store helpers shared with the TLE TensorView frontend.
