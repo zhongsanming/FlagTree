@@ -10,7 +10,8 @@ namespace mlir::triton {
 LogicalResult lowerTileSimdScopes(ModuleOp module) {
   SmallVector<scope::ScopeOp> scopes;
   module.walk([&](scope::ScopeOp scope) {
-    if (simd_scope::isSimdScope(scope))
+    if (simd_scope::isSimdScope(scope) &&
+        !scope->hasAttr("tle.simd.lowered"))
       scopes.push_back(scope);
   });
   for (auto scope : scopes) {

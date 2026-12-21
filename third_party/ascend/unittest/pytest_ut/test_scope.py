@@ -15,6 +15,21 @@ from triton._C.libtriton import ir
 from triton._C.libtriton import tle as tle_ir
 from triton._C.libtriton.ascend import ir as ascend_ir
 
+# pytest_ut/conftest.py declares an autouse, module-scoped `assign_npu` fixture
+# that depends on `worker_id` (pytest-xdist) and binds an NPU device. This suite
+# needs no NPU, so override it with a no-op for this module: the file then runs
+# under a bare `pytest <file>` (no xdist) and in NPU-less CI, while the normal
+# xdist harness and `python -m unittest` are unaffected. Guarded so unittest
+# runs even when pytest is not installed.
+try:
+    import pytest as _pytest
+
+    @_pytest.fixture(scope="module", autouse=True)
+    def assign_npu():  # noqa: D401 - shadows conftest fixture of the same name
+        yield
+except ImportError:
+    pass
+
 
 class Options:
     num_warps = 4

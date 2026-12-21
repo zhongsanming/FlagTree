@@ -175,10 +175,7 @@ LogicalResult checkTileAlignment(Operation *op, Value tile,
 LogicalResult checkRegisterReadable(Operation *op, Value tile,
                                     MemRefType tileType, int64_t requiredBits,
                                     MemRefTraceCache *cache) {
-  int64_t tileBits =
-      tileType.getNumElements() * tileType.getElementTypeBitWidth();
-  if (requiredBits <= 0 || tileBits >= requiredBits ||
-      tileBits >= kVectorRegisterBits)
+  if (requiredBits <= 0)
     return success();
   SmallVector<int64_t> tileStrides;
   int64_t tileOffset = 0;
@@ -201,9 +198,17 @@ LogicalResult checkRegisterReadable(Operation *op, Value tile,
   if (!hasContiguousLayout(rootType, &rootOffset, &rootOffsetStatic) ||
       !rootOffsetStatic || rootOffset != 0)
     return success();
-  int64_t remainingBits = std::max<int64_t>(
-      0, (rootType.getNumElements() - tileOffset) *
-             tileType.getElementTypeBitWidth());
+  int64_t tileElements = tileType.getNumElements();
+  int64_t rootElements = rootType.getNumElements();
+  if (tileOffset + tileElements > rootElements) {
+    return op->emitOpError()
+           << "load accesses out of bounds: elements [" << tileOffset << ", "
+           << (tileOffset + tileElements) << ") do not fit in the "
+           << rootElements << "-element allocation; pad the UB buffer or "
+           << "adjust the subview";
+  }
+  int64_t remainingBits = (rootElements - tileOffset) *
+                          tileType.getElementTypeBitWidth();
   if (remainingBits >= requiredBits)
     return success();
   int64_t tileOffsetBits = tileOffset * tileType.getElementTypeBitWidth();

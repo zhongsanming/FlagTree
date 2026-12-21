@@ -56,6 +56,8 @@ std::optional<hivmave::FunctionDistType> getPredicateDensity(MemRefType type) {
 
 /// The register combining kind for a reduction's combiner op, or nothing.
 std::optional<vector::CombiningKind> getCombiningKind(Operation *combiner) {
+  if (!combiner)
+    return std::nullopt;
   if (isa<arith::AddFOp, arith::AddIOp>(combiner))
     return vector::CombiningKind::ADD;
   if (isa<arith::MaxNumFOp>(combiner))
@@ -995,6 +997,7 @@ LogicalResult TileSimdLowering::run() {
     return failure();
   insertStoreLoadBarriers(*entryBlock);
   markVectorFunction();
+  scopeOp->setAttr("tle.simd.lowered", UnitAttr::get(scopeOp.getContext()));
   return success();
 }
 

@@ -26,6 +26,21 @@ from triton._C.libtriton import tle as tle_ir
 from triton._C.libtriton.ascend import ir as ascend_ir
 from triton._C.libtriton.ascend import passes as ascend_passes
 
+# pytest_ut/conftest.py declares an autouse, module-scoped `assign_npu` fixture
+# that depends on `worker_id` (pytest-xdist) and binds an NPU device. This suite
+# needs no NPU, so override it with a no-op for this module: the file then runs
+# under a bare `pytest <file>` (no xdist) and in NPU-less CI, while the normal
+# xdist harness and `python -m unittest` are unaffected. Guarded so unittest
+# runs even when pytest is not installed.
+try:
+    import pytest as _pytest
+
+    @_pytest.fixture(scope="module", autouse=True)
+    def assign_npu():  # noqa: D401 - shadows conftest fixture of the same name
+        yield
+except ImportError:
+    pass
+
 
 class Options:
     num_warps = 4
@@ -37,6 +52,8 @@ class Options:
     sanitize_overflow = True
     compile_on_910_95 = True
     compile_mode = "simd"
+    enable_reduce_sum_strength = False
+    enable_graph_optimize = False
     # Queried when a kernel uses a float8 type (tl.float8e5 et al).
     supported_fp8_dtypes = ("fp8e5", "fp8e5b16", "fp8e4nv", "fp8e4b8", "fp8e4b15")
 
@@ -74,12 +91,37 @@ def compile_and_lower_impl(kernel, signature, add_inliner):
     return str(module)
 
 
+def compile_through_ttir_to_linalg(kernel, signature):
+    """Run the real make_ttir + ttir_to_linalg pipeline (re-enters commonir)."""
+    from triton.backends.ascend.compiler import make_ttir, ttir_to_linalg
+
+    src = ASTSource(kernel, signature, {})
+    context = ir.context()
+    ir.load_dialects(context)
+    tle_ir.load_dialects(context)
+    tle_ir.load_tile_dialects(context)
+    ascend_ir.load_dialects(context)
+    module = ast_to_ttir(kernel, src, context, Options(), {}, {})
+    metadata = {
+        "compile_on_910_95": True,
+        "enable_dynamic_cv_pipeline": False,
+    }
+    make_ttir(module, metadata, Options())
+    assert module.verify(), "make_ttir produced illegal IR"
+    return ttir_to_linalg(module, metadata, Options())
+
+
 # ============== Kernels ==============
 
 
 @triton.jit
 def _combine_mul(a, b):
     return a * b
+
+
+@triton.jit
+def _combine_add_extra(a, b):
+    return a + b + 1.0
 
 
 @triton.jit
@@ -838,6 +880,17 @@ def kernel_v4b_small_alloc(X):
 
 
 @triton.jit
+def kernel_v4b_oob_full_tile(X):
+    """A full-register subview past the root end would read out of bounds."""
+    src = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    dst = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        t = tle.dsa.subview(src, (8, ), (64, ), (1, ))
+        v = tle.vload(t)
+        tle.vstore(dst, v)
+
+
+@triton.jit
 def kernel_v4b_tail_subview(X):
     """A non-zero static subview offset must account for the remaining UB."""
     src = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
@@ -1097,6 +1150,29 @@ def kernel_nested_inlined_call(X, N):
         v = tle.vload(x)
         scale = _loop_callee(N)
         tle.vstore(x, v + scale)
+
+
+@triton.jit
+def _simd_helper(x, y):
+    v = tle.vload(x)
+    tle.vstore(y, v * 2.0)
+
+
+@triton.jit
+def kernel_helper_in_simd_scope(X):
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    y = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        _simd_helper(x, y)
+
+
+@triton.jit
+def kernel_reduce_multi_op(X):
+    x = tle.dsa.alloc((64, ), tl.float32, tle.dsa.ascend.UB)
+    o = tle.dsa.alloc((1, ), tl.float32, tle.dsa.ascend.UB)
+    with tle.scope.simd():
+        v = tle.vload(x)
+        tle.vstore(o, tl.reduce(v, 0, _combine_add_extra))
 
 
 @triton.jit
@@ -1511,6 +1587,7 @@ def test_lowering_rejects_unsupported_reduce_combiner(capfd):
         (kernel_reduce_mul, {"X": "*fp32"}),
         (kernel_reduce_and, {"X": "*i32"}),
         (kernel_reduce_or, {"X": "*i32"}),
+        (kernel_reduce_multi_op, {"X": "*fp32"}),
     ):
         with pytest.raises(RuntimeError):
             compile_and_lower(kernel, sig)
@@ -1777,6 +1854,28 @@ def test_lowering_scalar_store_no_dead_broadcast():
     assert mlir.count("vector.broadcast") == 1
     mlir = compile_and_lower(kernel_ontept_scalar, {"X": "*fp32"})
     assert mlir.count("vector.broadcast") == 1
+
+
+def test_lowering_rejects_oob_full_register_subview(capfd):
+    with pytest.raises(RuntimeError):
+        compile_and_lower(kernel_v4b_oob_full_tile, {"X": "*fp32"})
+    err = capfd.readouterr().err
+    assert "out of bounds" in err
+    assert "64-element allocation" in err
+
+
+def test_full_ttir_to_linalg_pipeline_lowers_simd_once():
+    mlir = compile_through_ttir_to_linalg(kernel_scalar_literal,
+                                          {"X": "*fp32", "O": "*fp32"})
+    assert "tle.simd.lowered" in mlir
+
+
+def test_lowering_helper_inside_simd_scope():
+    mlir = compile_and_lower(kernel_helper_in_simd_scope, {"X": "*fp32"})
+    assert "vector.transfer_read" in mlir
+    assert "vector.transfer_write" in mlir
+    assert "tle.vload" not in mlir
+    assert "tle.vstore" not in mlir
 
 
 def test_lowering_rejects_unsupported_ops():
